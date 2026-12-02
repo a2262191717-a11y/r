@@ -407,6 +407,8 @@ function isCdnModeRequest(req: Request): boolean {
   return String(req.query.cdn ?? '') === '1';
 }
 
+const DEFAULT_NUKIBOOKS_WORKER_URL = 'https://nuki.a226219171717.workers.dev';
+
 function normalizeCdnBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
@@ -414,6 +416,22 @@ function normalizeCdnBaseUrl(raw: string): string {
     return trimmed;
   }
   return '';
+}
+
+function resolveNukibooksWorkerBase(): string {
+  const raw = (process.env.NUKIBOOKS_WORKER_URL || '').trim();
+  return normalizeCdnBaseUrl(raw || DEFAULT_NUKIBOOKS_WORKER_URL);
+}
+
+function buildWorkerForwardHeaders(req: Request): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const solver = req.header('x-flaresolverr-url');
+  const ua = req.header('x-custom-ua');
+  const cookie = req.header('x-custom-cookie');
+  if (solver && solver.trim()) headers['x-flaresolverr-url'] = solver.trim();
+  if (ua && ua.trim()) headers['x-custom-ua'] = ua.trim();
+  if (cookie && cookie.trim()) headers['x-custom-cookie'] = cookie.trim();
+  return headers;
 }
 
 function buildWeakEtag(seed: string): string {
@@ -567,7 +585,7 @@ export function createApiApp(): express.Express {
       ok: true,
       hasServerFlareSolverr: Boolean(process.env.FLARESOLVERR_URL?.trim()),
       cdnBaseUrl: normalizeCdnBaseUrl(process.env.CDN_BASE_URL || ''),
-      nukibooksWorkerUrl: normalizeCdnBaseUrl(process.env.NUKIBOOKS_WORKER_URL || ''),
+      nukibooksWorkerUrl: resolveNukibooksWorkerBase(),
       isRender: Boolean(process.env.RENDER),
     });
   });
@@ -1775,6 +1793,32 @@ export function createApiApp(): express.Express {
         targetUrl = u.toString();
       }
 
+      const workerBase = resolveNukibooksWorkerBase();
+      if (workerBase) {
+        try {
+          const workerParams = new URLSearchParams({ page: String(page) });
+          if (category) workerParams.set('category', category);
+          if (sortType) workerParams.set('type', sortType);
+          if (q) workerParams.set('q', q);
+          if (String(req.query.refresh ?? '') === '1') workerParams.set('refresh', '1');
+          const workerRes = await fetch(
+            `${workerBase}/api/cf/nukibooks/list?${workerParams.toString()}`,
+            {
+              method: 'GET',
+              headers: buildWorkerForwardHeaders(req),
+              signal: AbortSignal.timeout(20000),
+            },
+          );
+          const workerJson = (await workerRes.json()) as Record<string, unknown>;
+          if (workerRes.ok && typeof workerJson?.ok === 'boolean') {
+            res.json(workerJson);
+            return;
+          }
+        } catch {
+          // Fall back to direct origin fetch if worker is unreachable
+        }
+      }
+
       await respondWithSiteCache(
         req,
         res,
@@ -1843,6 +1887,30 @@ export function createApiApp(): express.Express {
         allowedHosts: ['nukibooks.com', 'www.nukibooks.com'],
         requireHttps: true,
       });
+
+      const workerBase = resolveNukibooksWorkerBase();
+      if (workerBase) {
+        try {
+          const workerParams = new URLSearchParams({ url: validated.toString() });
+          if (rawId) workerParams.set('id', rawId);
+          if (String(req.query.refresh ?? '') === '1') workerParams.set('refresh', '1');
+          const workerRes = await fetch(
+            `${workerBase}/api/cf/nukibooks/detail?${workerParams.toString()}`,
+            {
+              method: 'GET',
+              headers: buildWorkerForwardHeaders(req),
+              signal: AbortSignal.timeout(25000),
+            },
+          );
+          const workerJson = (await workerRes.json()) as Record<string, unknown>;
+          if (workerRes.ok && typeof workerJson?.ok === 'boolean') {
+            res.json(workerJson);
+            return;
+          }
+        } catch {
+          // Fall back to direct origin fetch if worker is unreachable
+        }
+      }
 
       await respondWithSiteCache(
         req,
@@ -2762,6 +2830,31 @@ export function createApiApp(): express.Express {
         if (typeof item !== 'string' || !item.trim()) continue;
         const validated = await validateExternalUrl(item.trim(), { requireHttps: true });
         safeUrls.push(validated.toString());
+      }
+
+      const workerBase = resolveNukibooksWorkerBase();
+      if (workerBase && referer.includes('nukibooks.com')) {
+        try {
+          const workerRes = await fetch(`${workerBase}/api/cf/nukibooks/pages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...buildWorkerForwardHeaders(req),
+            },
+            body: JSON.stringify({ urls: safeUrls, referer }),
+            signal: AbortSignal.timeout(25000),
+          });
+          const workerJson = (await workerRes.json()) as {
+            ok?: boolean;
+            images?: Array<{ url: string; base64: string }>;
+          };
+          if (workerRes.ok && workerJson?.ok && Array.isArray(workerJson.images)) {
+            res.json({ ok: true, images: workerJson.images });
+            return;
+          }
+        } catch {
+          // Fall back to direct batch fetch if worker is unreachable
+        }
       }
 
       const images = await fetchImagesAsBase64Batch(safeUrls, referer, 8);

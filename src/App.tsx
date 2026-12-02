@@ -49,7 +49,8 @@ import { apiFetch, isGasRuntime } from './utils/gasTransport';
 const AGE_STORAGE_KEY = 'streamlens_age_verified_v1';
 const TERMS_STORAGE_KEY = 'streamlens_terms_accepted_v1';
 const CLIENT_CACHE_TTL_MS = 4 * 60 * 1000;
-const CLIENT_CACHE_MAX_ENTRIES = 90;
+const GAS_CLIENT_CACHE_TTL_MS = 15 * 60 * 1000;
+const CLIENT_CACHE_MAX_ENTRIES = 160;
 
 const EMPTY_PAGINATION: PaginationInfo = {
   currentPage: 1,
@@ -359,8 +360,10 @@ export default function App() {
     async (
       pathAndQuery: string,
       refresh = false,
-      ttlMs = CLIENT_CACHE_TTL_MS,
+      ttlMs?: number,
     ): Promise<{ ok: boolean; data: any }> => {
+      const effectiveTtlMs =
+        ttlMs ?? (isGasRuntime(config.apiBaseUrl) ? GAS_CLIENT_CACHE_TTL_MS : CLIENT_CACHE_TTL_MS);
       const useCdn = !isGasRuntime(config.apiBaseUrl);
       const basePath =
         useCdn && !pathAndQuery.includes('cdn=1')
@@ -385,7 +388,7 @@ export default function App() {
 
       if (res.ok && data?.ok) {
         if (cache.has(basePath)) cache.delete(basePath);
-        cache.set(basePath, { data, expiresAt: Date.now() + ttlMs });
+        cache.set(basePath, { data, expiresAt: Date.now() + effectiveTtlMs });
         if (cache.size > CLIENT_CACHE_MAX_ENTRIES) {
           const oldestKey = cache.keys().next().value;
           if (oldestKey !== undefined) cache.delete(oldestKey);
@@ -952,18 +955,30 @@ export default function App() {
         if (category) params.set('category', category);
         if (type) params.set('type', type);
         if (q) params.set('q', q);
-        const useCfEdgeNukibooks =
-          !isGasRuntime(config.apiBaseUrl) &&
-          Boolean(normalizeApiBase(config.nukibooksWorkerUrl) || normalizeApiBase(config.cdnBaseUrl));
-        const { ok, data } = useCfEdgeNukibooks
-          ? await fetchCachedNukibooksCfJson(
+        const useCfEdgeNukibooks = Boolean(
+          normalizeApiBase(config.nukibooksWorkerUrl) || normalizeApiBase(config.cdnBaseUrl),
+        );
+        let responsePair: { ok: boolean; data: any };
+        if (useCfEdgeNukibooks) {
+          try {
+            responsePair = await fetchCachedNukibooksCfJson(
               `/list?${params.toString()}`,
               Boolean(opts.refresh),
-            )
-          : await fetchCachedApiJson(
+            );
+          } catch (edgeErr) {
+            if (!isGasRuntime(config.apiBaseUrl)) throw edgeErr;
+            responsePair = await fetchCachedApiJson(
               `/api/sites/nukibooks/list?${params.toString()}`,
               Boolean(opts.refresh),
             );
+          }
+        } else {
+          responsePair = await fetchCachedApiJson(
+            `/api/sites/nukibooks/list?${params.toString()}`,
+            Boolean(opts.refresh),
+          );
+        }
+        const { ok, data } = responsePair;
         if (!ok || !data.ok) {
           if (data.cloudflareBlocked) {
             setCfBlock({ message: data.error, targetUrl: data.targetUrl });
@@ -1510,19 +1525,31 @@ export default function App() {
       if (item.id) params.set('id', item.id);
       const useCfEdgeNukibooks =
         site === 'nukibooks' &&
-        !isGasRuntime(config.apiBaseUrl) &&
         Boolean(normalizeApiBase(config.nukibooksWorkerUrl) || normalizeApiBase(config.cdnBaseUrl));
-      const { ok, data } = useCfEdgeNukibooks
-        ? await fetchCachedNukibooksCfJson(
+      let responsePair: { ok: boolean; data: any };
+      if (useCfEdgeNukibooks) {
+        try {
+          responsePair = await fetchCachedNukibooksCfJson(
             `/detail?${params.toString()}`,
             false,
-            10 * 60 * 1000,
-          )
-        : await fetchCachedApiJson(
+            15 * 60 * 1000,
+          );
+        } catch (edgeErr) {
+          if (!isGasRuntime(config.apiBaseUrl)) throw edgeErr;
+          responsePair = await fetchCachedApiJson(
             `/api/sites/${routeSite}/detail?${params.toString()}`,
             false,
-            10 * 60 * 1000,
+            15 * 60 * 1000,
           );
+        }
+      } else {
+        responsePair = await fetchCachedApiJson(
+          `/api/sites/${routeSite}/detail?${params.toString()}`,
+          false,
+          15 * 60 * 1000,
+        );
+      }
+      const { ok, data } = responsePair;
 
       if (!ok || !data.ok) {
         if (data.cloudflareBlocked) {

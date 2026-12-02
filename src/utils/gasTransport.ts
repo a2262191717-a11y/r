@@ -162,6 +162,10 @@ export async function apiFetch(
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  if (dto?.bodyText && isGasQuotaMessage(dto.bodyText)) {
+    tripClientQuotaPause();
+  }
+
   const respHeaders = new Headers(dto?.headers ?? { 'Content-Type': 'application/json; charset=utf-8' });
   const status = typeof dto?.status === 'number' && dto.status >= 200 ? dto.status : 500;
   return new Response(dto?.bodyText ?? '', {
@@ -175,10 +179,32 @@ interface GasImagesBatchDto {
   results?: Record<string, string>;
 }
 
-const IMAGE_CACHE_MAX = 500;
-const IMAGE_BATCH_MAX = 8;
+const IMAGE_CACHE_MAX = 1500;
+const FAILED_IMAGE_CACHE_MAX = 600;
+const FAILED_IMAGE_TTL_MS = 10 * 60 * 1000;
+const IMAGE_BATCH_MAX = 12;
+const IMAGE_BATCH_DEBOUNCE_MS = 40;
+const QUOTA_PAUSE_MS = 60 * 1000;
+
 const imageDataUrlCache = new Map<string, string>();
+const failedImageExpiryMap = new Map<string, number>();
 const inFlightImages = new Map<string, Promise<string>>();
+let clientQuotaPauseUntil = 0;
+
+function isGasQuotaMessage(text: string): boolean {
+  if (!text) return false;
+  return /too many times.*urlfetch|urlfetch.*too many times|1\s*日にサービス\s*urlfetch|urlfetch.*回数が多すぎ/i.test(
+    text,
+  );
+}
+
+function tripClientQuotaPause(): void {
+  clientQuotaPauseUntil = Math.max(clientQuotaPauseUntil, Date.now() + QUOTA_PAUSE_MS);
+}
+
+function isClientQuotaPaused(): boolean {
+  return Date.now() < clientQuotaPauseUntil;
+}
 
 let pendingBatchUrls: Array<{
   url: string;
@@ -188,11 +214,30 @@ let pendingBatchTimer: ReturnType<typeof setTimeout> | null = null;
 
 function cacheImageDataUrl(key: string, dataUrl: string): void {
   if (!dataUrl || !dataUrl.startsWith('data:image/')) return;
+  failedImageExpiryMap.delete(key);
   if (imageDataUrlCache.size >= IMAGE_CACHE_MAX) {
     const oldest = imageDataUrlCache.keys().next().value;
     if (oldest !== undefined) imageDataUrlCache.delete(oldest);
   }
   imageDataUrlCache.set(key, dataUrl);
+}
+
+function markImageFailed(key: string): void {
+  if (failedImageExpiryMap.size >= FAILED_IMAGE_CACHE_MAX) {
+    const oldest = failedImageExpiryMap.keys().next().value;
+    if (oldest !== undefined) failedImageExpiryMap.delete(oldest);
+  }
+  failedImageExpiryMap.set(key, Date.now() + FAILED_IMAGE_TTL_MS);
+}
+
+function isImageNegativelyCached(key: string): boolean {
+  const exp = failedImageExpiryMap.get(key);
+  if (exp === undefined) return false;
+  if (Date.now() > exp) {
+    failedImageExpiryMap.delete(key);
+    return false;
+  }
+  return true;
 }
 
 function flushImageProxyBatch(): void {
@@ -207,15 +252,31 @@ function flushImageProxyBatch(): void {
     pendingBatchTimer = setTimeout(flushImageProxyBatch, 0);
   }
 
+  if (isClientQuotaPaused()) {
+    for (const item of batch) item.resolve('');
+    return;
+  }
+
   if (batch.length === 1) {
     const item = batch[0];
     callGasFunction<GasImageProxyDto>('gasProxyImageBase64', item.url)
       .then((dto) => {
+        if (dto?.error && isGasQuotaMessage(dto.error)) {
+          tripClientQuotaPause();
+        }
         const val = dto?.ok && dto.dataUrl && dto.dataUrl.startsWith('data:image/') ? dto.dataUrl : '';
         if (val) cacheImageDataUrl(item.url, val);
+        else markImageFailed(item.url);
         item.resolve(val);
       })
-      .catch(() => item.resolve(''));
+      .catch((err) => {
+        if (err instanceof Error && isGasQuotaMessage(err.message)) {
+          tripClientQuotaPause();
+        } else {
+          markImageFailed(item.url);
+        }
+        item.resolve('');
+      });
     return;
   }
 
@@ -227,10 +288,14 @@ function flushImageProxyBatch(): void {
         const raw = map[item.url] ?? '';
         const val = raw && raw.startsWith('data:image/') ? raw : '';
         if (val) cacheImageDataUrl(item.url, val);
+        else markImageFailed(item.url);
         item.resolve(val);
       }
     })
-    .catch(() => {
+    .catch((err) => {
+      if (err instanceof Error && isGasQuotaMessage(err.message)) {
+        tripClientQuotaPause();
+      }
       for (const item of batch) {
         item.resolve('');
       }
@@ -249,6 +314,10 @@ export async function gasProxyImageDataUrl(imageUrl: string): Promise<string> {
     return cached;
   }
 
+  if (isImageNegativelyCached(trimmed) || isClientQuotaPaused()) {
+    return '';
+  }
+
   const pending = inFlightImages.get(trimmed);
   if (pending) return pending;
 
@@ -257,7 +326,7 @@ export async function gasProxyImageDataUrl(imageUrl: string): Promise<string> {
     if (pendingBatchUrls.length >= IMAGE_BATCH_MAX) {
       flushImageProxyBatch();
     } else if (pendingBatchTimer === null) {
-      pendingBatchTimer = setTimeout(flushImageProxyBatch, 16);
+      pendingBatchTimer = setTimeout(flushImageProxyBatch, IMAGE_BATCH_DEBOUNCE_MS);
     }
   }).finally(() => {
     inFlightImages.delete(trimmed);

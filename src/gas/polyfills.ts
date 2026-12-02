@@ -912,7 +912,32 @@
           fetchOpts.payload = reqPayload;
         }
 
-        const res = g.UrlFetchApp.fetch(currentUrl, fetchOpts);
+        if (
+          typeof g.__gasUrlFetchQuotaUntil === 'number' &&
+          g.__gasUrlFetchQuotaUntil > Date.now()
+        ) {
+          throw new Error(
+            '1 日にサービス urlfetch を実行した回数が多すぎます。しばらく時間を置いてから再試行してください。',
+          );
+        }
+
+        let res: any;
+        try {
+          res = g.UrlFetchApp.fetch(currentUrl, fetchOpts);
+        } catch (err: any) {
+          const msg = err instanceof Error ? err.message : String(err ?? '');
+          if (
+            /too many times.*urlfetch|urlfetch.*too many times|1\s*日にサービス\s*urlfetch|urlfetch.*回数が多すぎ|quota/i.test(
+              msg,
+            )
+          ) {
+            g.__gasUrlFetchQuotaUntil = Date.now() + 2 * 60 * 1000;
+            throw new Error(
+              '1 日にサービス urlfetch を実行した回数が多すぎます。しばらく時間を置いてから再試行してください。',
+            );
+          }
+          throw err;
+        }
         const status: number = res.getResponseCode();
         const allHeaders: Record<string, string | string[]> =
           typeof res.getAllHeaders === 'function' ? res.getAllHeaders() : res.getHeaders();

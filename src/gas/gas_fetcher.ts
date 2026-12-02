@@ -6,6 +6,8 @@ export const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const imageBase64Cache = new GasScriptCache<string>('img_v1');
+const failedImageCache = new GasScriptCache<number>('img_fail_v1');
+const quotaCooldownCache = new GasScriptCache<number>('urlfetch_quota_v1');
 const cfSessionCache = new GasScriptCache<{
   cookie: string;
   userAgent: string;
@@ -15,6 +17,46 @@ const hkenCookieCache = new GasScriptCache<{
   cookie: string;
   fetchedAt: number;
 }>('hken_cookie_v1');
+
+const IMAGE_CACHE_TTL_MS = 3 * 60 * 60 * 1000;
+const IMAGE_CACHE_STALE_MS = 6 * 60 * 60 * 1000;
+const FAILED_IMAGE_TTL_MS = 15 * 60 * 1000;
+const QUOTA_COOLDOWN_MS = 2 * 60 * 1000;
+const QUOTA_EXCEEDED_MSG =
+  '1 日にサービス urlfetch を実行した回数が多すぎます。しばらく時間を置いてから再試行してください。';
+
+let localQuotaCooldownUntil = 0;
+
+export function isUrlFetchQuotaError(message: string): boolean {
+  if (!message) return false;
+  return /too many times.*urlfetch|urlfetch.*too many times|1\s*日にサービス\s*urlfetch|urlfetch.*回数が多すぎ|quota/i.test(
+    message,
+  );
+}
+
+export function isQuotaCooldownActive(): boolean {
+  const now = Date.now();
+  const g = globalThis as unknown as { __gasUrlFetchQuotaUntil?: number };
+  if (typeof g.__gasUrlFetchQuotaUntil === 'number' && g.__gasUrlFetchQuotaUntil > now) {
+    localQuotaCooldownUntil = Math.max(localQuotaCooldownUntil, g.__gasUrlFetchQuotaUntil);
+    return true;
+  }
+  if (localQuotaCooldownUntil > now) return true;
+  const hit = quotaCooldownCache.get('cooldown');
+  if (hit && hit.fresh && hit.value > now) {
+    localQuotaCooldownUntil = hit.value;
+    g.__gasUrlFetchQuotaUntil = hit.value;
+    return true;
+  }
+  return false;
+}
+
+function tripQuotaCooldown(): void {
+  const until = Date.now() + QUOTA_COOLDOWN_MS;
+  localQuotaCooldownUntil = until;
+  (globalThis as unknown as { __gasUrlFetchQuotaUntil?: number }).__gasUrlFetchQuotaUntil = until;
+  quotaCooldownCache.set('cooldown', until, QUOTA_COOLDOWN_MS, QUOTA_COOLDOWN_MS);
+}
 
 let cachedFlareSolverrUrlProp: string | null = null;
 
@@ -189,6 +231,19 @@ async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<Bridge
   const safeHeaders = sanitizeOutgoingHeaders(payload.headers || {});
   const collectedCookies: string[] = [];
 
+  if (isQuotaCooldownActive()) {
+    return {
+      ok: false,
+      status: 429,
+      finalUrl: currentUrl,
+      contentType: '',
+      cfMitigated: '',
+      setCookie: '',
+      buffer: Buffer.alloc(0),
+      error: QUOTA_EXCEEDED_MSG,
+    };
+  }
+
   try {
     const urlFetch = getUrlFetchApp();
     for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -343,6 +398,20 @@ async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<Bridge
       error: 'Too many redirects',
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Fetch failed';
+    if (isUrlFetchQuotaError(errMsg)) {
+      tripQuotaCooldown();
+      return {
+        ok: false,
+        status: 429,
+        finalUrl: currentUrl,
+        contentType: '',
+        cfMitigated: '',
+        setCookie: collectedCookies.join('; ').slice(0, 1024),
+        buffer: Buffer.alloc(0),
+        error: QUOTA_EXCEEDED_MSG,
+      };
+    }
     return {
       ok: false,
       status: 502,
@@ -351,7 +420,7 @@ async function callGasFetchBridge(payload: BridgeRequestPayload): Promise<Bridge
       cfMitigated: '',
       setCookie: collectedCookies.join('; ').slice(0, 1024),
       buffer: Buffer.alloc(0),
-      error: err instanceof Error ? err.message : 'Fetch failed',
+      error: errMsg,
     };
   }
 }
@@ -440,11 +509,22 @@ export async function fetchImageAsBase64(
   if (cached?.fresh) {
     return cached.value;
   }
+  const negHit = failedImageCache.get(cacheKey);
+  if (negHit?.fresh) {
+    return cached?.value ?? '';
+  }
+  if (isQuotaCooldownActive()) {
+    return cached?.value ?? '';
+  }
 
   return imageBase64Cache.coalesce(cacheKey, async () => {
     const recheck = imageBase64Cache.get(cacheKey);
     if (recheck?.fresh) {
       return recheck.value;
+    }
+    const recheckNeg = failedImageCache.get(cacheKey);
+    if (recheckNeg?.fresh) {
+      return cached?.value ?? '';
     }
 
     try {
@@ -457,9 +537,14 @@ export async function fetchImageAsBase64(
         asBase64: true,
       });
 
+      if (isUrlFetchQuotaError(res.error || '')) {
+        return cached?.value ?? '';
+      }
+
       if (
         (!res.ok || !res.base64) &&
-        (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)
+        (res.status === 502 || res.status === 503 || res.status === 504) &&
+        !isQuotaCooldownActive()
       ) {
         const g = globalThis as unknown as { Utilities?: { sleep?: (ms: number) => void } };
         g.Utilities?.sleep?.(250);
@@ -473,16 +558,20 @@ export async function fetchImageAsBase64(
       }
 
       if (!res.ok || !res.base64) {
+        if (res.status === 403 || res.status === 404 || res.status === 410 || res.status === 413) {
+          failedImageCache.set(cacheKey, 1, FAILED_IMAGE_TTL_MS, FAILED_IMAGE_TTL_MS);
+        }
         return cached?.value ?? '';
       }
 
       const detectedMime = detectImageMime(res.buffer, res.contentType);
       if (!detectedMime) {
+        failedImageCache.set(cacheKey, 1, FAILED_IMAGE_TTL_MS, FAILED_IMAGE_TTL_MS);
         return cached?.value ?? '';
       }
 
       const dataUri = `data:${detectedMime};base64,${res.base64}`;
-      imageBase64Cache.set(cacheKey, dataUri, 30 * 60 * 1000, 2 * 60 * 60 * 1000);
+      imageBase64Cache.set(cacheKey, dataUri, IMAGE_CACHE_TTL_MS, IMAGE_CACHE_STALE_MS);
       return dataUri;
     } catch {
       return cached?.value ?? '';
@@ -496,10 +585,11 @@ async function fetchImagesBatchViaFetchAll(
   maxBytes: number,
   concurrency: number,
   maxTotalChars = 3_500_000,
+  maxUncachedFetches = 60,
 ): Promise<string[]> {
   const results = new Array<string>(urls.length).fill('');
   const staleFallbacks = new Array<string>(urls.length).fill('');
-  const pendingIndices: number[] = [];
+  const pendingGroups = new Map<string, number[]>();
   let totalEncodedChars = 0;
 
   for (let i = 0; i < urls.length; i++) {
@@ -524,28 +614,53 @@ async function fetchImagesBatchViaFetchAll(
     if (hit?.value) {
       staleFallbacks[i] = hit.value;
     }
-    pendingIndices.push(i);
+    const negHit = failedImageCache.get(cacheKey);
+    if (negHit?.fresh) {
+      results[i] = staleFallbacks[i] || '';
+      continue;
+    }
+    const existingGroup = pendingGroups.get(u);
+    if (existingGroup) {
+      existingGroup.push(i);
+    } else if (pendingGroups.size < maxUncachedFetches) {
+      pendingGroups.set(u, [i]);
+    } else {
+      results[i] = staleFallbacks[i] || '';
+    }
   }
 
-  if (pendingIndices.length === 0 || totalEncodedChars >= maxTotalChars) {
+  const pendingUrls = Array.from(pendingGroups.keys());
+  if (pendingUrls.length === 0 || totalEncodedChars >= maxTotalChars || isQuotaCooldownActive()) {
+    for (const url of pendingUrls) {
+      const indices = pendingGroups.get(url) || [];
+      for (const idx of indices) {
+        if (!results[idx] && staleFallbacks[idx]) {
+          results[idx] = staleFallbacks[idx];
+        }
+      }
+    }
     return results;
   }
 
   const urlFetch = getUrlFetchApp();
   const batchSize = Math.max(1, Math.min(concurrency, 24));
 
-  for (let start = 0; start < pendingIndices.length; start += batchSize) {
-    if (totalEncodedChars >= maxTotalChars) break;
-    const chunkIndices = pendingIndices.slice(start, start + batchSize);
-    const validForChunk: Array<{ idx: number; url: string; req: Record<string, unknown> }> = [];
+  for (let start = 0; start < pendingUrls.length; start += batchSize) {
+    if (totalEncodedChars >= maxTotalChars || isQuotaCooldownActive()) break;
+    const chunkUrls = pendingUrls.slice(start, start + batchSize);
+    const validForChunk: Array<{
+      url: string;
+      indices: number[];
+      req: Record<string, unknown>;
+    }> = [];
 
-    for (const idx of chunkIndices) {
-      const targetUrl = urls[idx];
+    for (const targetUrl of chunkUrls) {
+      const indices = pendingGroups.get(targetUrl) || [];
       try {
         const validated = await validateExternalUrl(targetUrl);
         validForChunk.push({
-          idx,
-          url: validated.toString(),
+          url: targetUrl,
+          indices,
           req: {
             url: validated.toString(),
             method: 'get',
@@ -555,7 +670,9 @@ async function fetchImagesBatchViaFetchAll(
           },
         });
       } catch {
-        results[idx] = staleFallbacks[idx] || '';
+        for (const idx of indices) {
+          results[idx] = staleFallbacks[idx] || '';
+        }
       }
     }
 
@@ -564,7 +681,7 @@ async function fetchImagesBatchViaFetchAll(
     if (typeof urlFetch.fetchAll === 'function' && validForChunk.length > 1) {
       try {
         const responses = urlFetch.fetchAll(validForChunk.map((item) => item.req));
-        const retryItems: Array<{ idx: number }> = [];
+        const retryItems: Array<{ url: string; indices: number[] }> = [];
         for (let k = 0; k < validForChunk.length; k++) {
           const item = validForChunk[k];
           const res = responses[k];
@@ -576,6 +693,7 @@ async function fetchImagesBatchViaFetchAll(
           const rawBytes = res.getContent() || [];
           const { headerMap } = normalizeResponseHeaders(res);
           const detectedMime = detectImageMime(rawBytes, headerMap.get('content-type') || '');
+          const cacheKey = `${item.url}|${referer}|${maxBytes}`;
 
           if (
             code >= 200 &&
@@ -585,52 +703,76 @@ async function fetchImagesBatchViaFetchAll(
             detectedMime
           ) {
             const dataUri = `data:${detectedMime};base64,${encodeRawBytesToBase64(rawBytes)}`;
-            imageBase64Cache.set(
-              `${urls[item.idx]}|${referer}|${maxBytes}`,
-              dataUri,
-              30 * 60 * 1000,
-              2 * 60 * 60 * 1000,
-            );
-            if (totalEncodedChars + dataUri.length <= maxTotalChars) {
-              results[item.idx] = dataUri;
-              totalEncodedChars += dataUri.length;
+            imageBase64Cache.set(cacheKey, dataUri, IMAGE_CACHE_TTL_MS, IMAGE_CACHE_STALE_MS);
+            for (const idx of item.indices) {
+              if (totalEncodedChars + dataUri.length <= maxTotalChars) {
+                results[idx] = dataUri;
+                totalEncodedChars += dataUri.length;
+              }
             }
-          } else if (code === 403 || code === 429 || code === 502 || code === 503 || code === 504) {
+          } else if (code === 502 || code === 503 || code === 504) {
             retryItems.push(item);
           } else {
-            results[item.idx] = staleFallbacks[item.idx] || '';
+            if (
+              code === 403 ||
+              code === 404 ||
+              code === 410 ||
+              code === 413 ||
+              (code >= 200 && code < 300 && !detectedMime)
+            ) {
+              failedImageCache.set(cacheKey, 1, FAILED_IMAGE_TTL_MS, FAILED_IMAGE_TTL_MS);
+            }
+            for (const idx of item.indices) {
+              results[idx] = staleFallbacks[idx] || '';
+            }
           }
         }
-        if (retryItems.length > 0 && retryItems.length <= 8 && totalEncodedChars < maxTotalChars) {
+        if (
+          retryItems.length > 0 &&
+          retryItems.length <= 3 &&
+          totalEncodedChars < maxTotalChars &&
+          !isQuotaCooldownActive()
+        ) {
           const g = globalThis as unknown as { Utilities?: { sleep?: (ms: number) => void } };
           g.Utilities?.sleep?.(200);
           for (const rItem of retryItems) {
-            if (totalEncodedChars >= maxTotalChars) break;
-            const b64 = await fetchImageAsBase64(urls[rItem.idx], referer, maxBytes);
-            if (b64 && totalEncodedChars + b64.length <= maxTotalChars) {
-              results[rItem.idx] = b64;
-              totalEncodedChars += b64.length;
-            } else {
-              results[rItem.idx] = staleFallbacks[rItem.idx] || '';
+            if (totalEncodedChars >= maxTotalChars || isQuotaCooldownActive()) break;
+            const b64 = await fetchImageAsBase64(rItem.url, referer, maxBytes);
+            for (const idx of rItem.indices) {
+              if (b64 && totalEncodedChars + b64.length <= maxTotalChars) {
+                results[idx] = b64;
+                totalEncodedChars += b64.length;
+              } else {
+                results[idx] = staleFallbacks[idx] || '';
+              }
             }
           }
         } else {
           for (const rItem of retryItems) {
-            results[rItem.idx] = staleFallbacks[rItem.idx] || '';
+            for (const idx of rItem.indices) {
+              results[idx] = staleFallbacks[idx] || '';
+            }
           }
         }
         continue;
-      } catch {
-        // fallback to sequential if fetchAll fails on a chunk
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (isUrlFetchQuotaError(msg)) {
+          tripQuotaCooldown();
+          break;
+        }
+        // fallback to sequential if fetchAll fails on a non-quota error
       }
     }
 
     for (const item of validForChunk) {
-      if (totalEncodedChars >= maxTotalChars) break;
-      const b64 = await fetchImageAsBase64(urls[item.idx], referer, maxBytes);
-      if (b64 && totalEncodedChars + b64.length <= maxTotalChars) {
-        results[item.idx] = b64;
-        totalEncodedChars += b64.length;
+      if (totalEncodedChars >= maxTotalChars || isQuotaCooldownActive()) break;
+      const b64 = await fetchImageAsBase64(item.url, referer, maxBytes);
+      for (const idx of item.indices) {
+        if (b64 && totalEncodedChars + b64.length <= maxTotalChars) {
+          results[idx] = b64;
+          totalEncodedChars += b64.length;
+        }
       }
     }
   }
@@ -640,10 +782,10 @@ async function fetchImagesBatchViaFetchAll(
 
 export async function attachBase64Thumbnails<T extends { thumbnail: string }>(
   items: T[],
-  concurrency = 24,
+  concurrency = 16,
   referer = 'https://njavtv.com/',
 ): Promise<T[]> {
-  const effectiveConcurrency = Math.max(concurrency, 24);
+  const effectiveConcurrency = Math.max(concurrency, 16);
   const results = items.map((item) => ({ ...item }));
   const urls = results.map((item) => item.thumbnail || '');
   const encoded = await fetchImagesBatchViaFetchAll(
@@ -652,6 +794,7 @@ export async function attachBase64Thumbnails<T extends { thumbnail: string }>(
     2 * 1024 * 1024,
     effectiveConcurrency,
     4_000_000,
+    24,
   );
   for (let i = 0; i < results.length; i++) {
     if (encoded[i]) {
@@ -899,14 +1042,11 @@ export async function fetchTargetPage(
   let cfBlocked = isCloudflareChallenge(res.status, res.cfMitigated, html);
 
   const isTransientStatus =
-    res.status === 429 ||
     res.status === 502 ||
     res.status === 503 ||
-    res.status === 504 ||
-    (res.status >= 520 && res.status <= 524);
-  const canRetryChallengedPop = res.status === 403 && !solverEndpoint && !customCookie;
+    res.status === 504;
 
-  if ((!cfBlocked && isTransientStatus) || canRetryChallengedPop) {
+  if (!cfBlocked && isTransientStatus && !isQuotaCooldownActive() && !isUrlFetchQuotaError(res.error || '')) {
     const g = globalThis as unknown as { Utilities?: { sleep?: (ms: number) => void } };
     g.Utilities?.sleep?.(400);
     res = await callGasFetchBridge({
@@ -978,6 +1118,9 @@ export async function fetchSitePath(
     const res = await fetchTargetPage(`${base}${cleanPath}`, options);
     lastResult = res;
     if (res.ok) return res;
+    if (res.status === 429 || isUrlFetchQuotaError(res.error || '') || isQuotaCooldownActive()) {
+      break;
+    }
   }
   return (
     lastResult ?? {

@@ -14,7 +14,7 @@ import {
   Search,
   SlidersHorizontal,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type {
   DownloadQueueItem,
@@ -62,15 +62,51 @@ function MediaThumbnail({
   apiBaseUrl: string;
   cdnBaseUrl?: string;
 }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [failed, setFailed] = useState(false);
   const [gasSrc, setGasSrc] = useState('');
+  const [isNearViewport, setIsNearViewport] = useState(false);
+
+  const needsGasProxy =
+    Boolean(src) &&
+    !SAFE_BASE64_IMAGE_RE.test(src) &&
+    isGasRuntime(apiBaseUrl) &&
+    (src.startsWith('https://') || src.startsWith('http://'));
 
   useEffect(() => {
     setFailed(false);
     setGasSrc('');
-    if (!src || SAFE_BASE64_IMAGE_RE.test(src)) return;
-    if (!isGasRuntime(apiBaseUrl)) return;
-    if (!src.startsWith('https://') && !src.startsWith('http://')) return;
+    setIsNearViewport(false);
+    if (!needsGasProxy) return;
+
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsNearViewport(true);
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) {
+      setIsNearViewport(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setIsNearViewport(true);
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: '240px 0px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [src, apiBaseUrl, needsGasProxy]);
+
+  useEffect(() => {
+    if (!needsGasProxy || !isNearViewport) return;
 
     let cancelled = false;
     void gasProxyImageDataUrl(src).then((dataUrl) => {
@@ -84,7 +120,7 @@ function MediaThumbnail({
     return () => {
       cancelled = true;
     };
-  }, [src, apiBaseUrl]);
+  }, [src, needsGasProxy, isNearViewport]);
 
   const resolvedSrc = SAFE_BASE64_IMAGE_RE.test(src)
     ? src
@@ -95,6 +131,7 @@ function MediaThumbnail({
   if (!resolvedSrc || failed) {
     return (
       <div
+        ref={containerRef}
         className={`${
           portrait ? 'aspect-[3/4]' : 'aspect-video'
         } w-full rounded-lg bg-[#16161C] border border-zinc-800/80 flex flex-col items-center justify-center p-4 text-center`}
@@ -111,6 +148,7 @@ function MediaThumbnail({
 
   return (
     <div
+      ref={containerRef}
       className={`${
         portrait ? 'aspect-[3/4]' : 'aspect-video'
       } w-full overflow-hidden rounded-lg bg-[#121216] border border-zinc-800/80`}

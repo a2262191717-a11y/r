@@ -96,14 +96,18 @@ export function MangaReader({
   const normalizedNukibooksWorker =
     normalizeApiBase(nukibooksWorkerUrl) || normalizeApiBase(cdnBaseUrl);
   const isNukibooksCfBase64 =
-    isCdnMode &&
     Boolean(normalizedNukibooksWorker) &&
     (manga?.referer || '').includes('nukibooks.com');
   const useDirectCdnImages = isCdnMode && !isNukibooksCfBase64;
+  const useLazyGasPaging = !isCdnMode && !isNukibooksCfBase64;
 
   const [pageImages, setPageImages] = useState<Record<string, string>>({});
   const pageImagesRef = useRef<Record<string, string>>({});
   pageImagesRef.current = pageImages;
+
+  const [failedPages, setFailedPages] = useState<Record<string, boolean>>({});
+  const failedPagesRef = useRef<Record<string, boolean>>({});
+  failedPagesRef.current = failedPages;
 
   const [cdnLoadedUrls, setCdnLoadedUrls] = useState<Record<string, boolean>>({});
   const [cdnErrorUrls, setCdnErrorUrls] = useState<Record<string, boolean>>({});
@@ -113,6 +117,12 @@ export function MangaReader({
   const [viewMode, setViewMode] = useState<'scroll' | 'single'>('scroll');
   const [currentPageIndex, setCurrentPageIndex] = useState(0);
   const [widthMode, setWidthMode] = useState<'fit' | 'wide'>('fit');
+
+  const pendingQueueRef = useRef<string[]>([]);
+  const queuedOrActiveRef = useRef<Set<string>>(new Set());
+  const processingQueueRef = useRef(false);
+  const activeSessionIdRef = useRef(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Multi-format download state
   const [exportFormat, setExportFormat] = useState<MangaExportFormat>('cbz');
@@ -162,31 +172,40 @@ export function MangaReader({
     async (urls: string[], referer: string, signal?: AbortSignal) => {
       if (isNukibooksCfBase64) {
         const cfPagesUrl = buildCdnNukibooksUrl('/pages', normalizedNukibooksWorker);
-        if (!cfPagesUrl) return [];
-        const rawHeaders = buildHeaders();
-        const cfHeaders: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        for (const k of ['x-flaresolverr-url', 'x-custom-ua', 'x-custom-cookie']) {
-          if (rawHeaders[k]) cfHeaders[k] = rawHeaders[k];
+        if (cfPagesUrl) {
+          try {
+            const rawHeaders = buildHeaders();
+            const cfHeaders: Record<string, string> = {
+              'Content-Type': 'application/json',
+            };
+            for (const k of ['x-flaresolverr-url', 'x-custom-ua', 'x-custom-cookie']) {
+              if (rawHeaders[k]) cfHeaders[k] = rawHeaders[k];
+            }
+            const cfRes = await fetch(cfPagesUrl, {
+              method: 'POST',
+              mode: 'cors',
+              credentials: 'omit',
+              headers: cfHeaders,
+              body: JSON.stringify({ urls, referer }),
+              signal,
+            });
+            if (cfRes.ok) {
+              const cfData = (await cfRes.json()) as {
+                ok?: boolean;
+                images?: Array<{ url: string; base64: string }>;
+              };
+              if (cfData.ok && Array.isArray(cfData.images)) {
+                return cfData.images.filter(
+                  (img) => Boolean(img.base64) && SAFE_BASE64_IMAGE_RE.test(img.base64),
+                );
+              }
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
+            if (isCdnMode) return [];
+          }
+          if (isCdnMode) return [];
         }
-        const cfRes = await fetch(cfPagesUrl, {
-          method: 'POST',
-          mode: 'cors',
-          credentials: 'omit',
-          headers: cfHeaders,
-          body: JSON.stringify({ urls, referer }),
-          signal,
-        });
-        if (!cfRes.ok) return [];
-        const cfData = (await cfRes.json()) as {
-          ok?: boolean;
-          images?: Array<{ url: string; base64: string }>;
-        };
-        if (!cfData.ok || !Array.isArray(cfData.images)) return [];
-        return cfData.images.filter(
-          (img) => Boolean(img.base64) && SAFE_BASE64_IMAGE_RE.test(img.base64),
-        );
       }
 
       const init: RequestInit = {
@@ -212,10 +231,86 @@ export function MangaReader({
         (img) => Boolean(img.base64) && SAFE_BASE64_IMAGE_RE.test(img.base64),
       );
     },
-    [apiBaseUrl, buildHeaders, isNukibooksCfBase64, normalizedNukibooksWorker],
+    [apiBaseUrl, buildHeaders, isCdnMode, isNukibooksCfBase64, normalizedNukibooksWorker],
+  );
+
+  const enqueueGasPageUrls = useCallback(
+    (urls: string[]) => {
+      if (!manga || !useLazyGasPaging) return;
+      let added = false;
+      for (const u of urls) {
+        if (!u) continue;
+        if (pageImagesRef.current[u] || failedPagesRef.current[u]) continue;
+        if (queuedOrActiveRef.current.has(u)) continue;
+        queuedOrActiveRef.current.add(u);
+        pendingQueueRef.current.push(u);
+        added = true;
+      }
+      if (!added || processingQueueRef.current) return;
+
+      const sessionId = activeSessionIdRef.current;
+      const referer = manga.referer || 'https://momon-ga.com/';
+      processingQueueRef.current = true;
+      setLoadingRemaining(true);
+
+      const drain = async () => {
+        const BATCH_SIZE = 6;
+        try {
+          while (pendingQueueRef.current.length > 0) {
+            if (activeSessionIdRef.current !== sessionId) return;
+            const batch = pendingQueueRef.current.splice(0, BATCH_SIZE);
+            let validImages: Array<{ url: string; base64: string }> = [];
+            try {
+              validImages = await fetchPagesBatch(batch, referer);
+            } catch {
+              validImages = [];
+            }
+            if (activeSessionIdRef.current !== sessionId) return;
+
+            const foundSet = new Set(validImages.map((img) => img.url));
+            if (validImages.length > 0) {
+              setPageImages((prev) => {
+                const next = { ...prev };
+                for (const img of validImages) {
+                  next[img.url] = img.base64;
+                }
+                pageImagesRef.current = next;
+                return next;
+              });
+            }
+            const missedUrls = batch.filter((u) => !foundSet.has(u));
+            if (missedUrls.length > 0) {
+              setFailedPages((prev) => {
+                const next = { ...prev };
+                for (const u of missedUrls) {
+                  next[u] = true;
+                }
+                failedPagesRef.current = next;
+                return next;
+              });
+            }
+            for (const u of batch) {
+              queuedOrActiveRef.current.delete(u);
+            }
+          }
+        } finally {
+          if (activeSessionIdRef.current === sessionId) {
+            processingQueueRef.current = false;
+            setLoadingRemaining(false);
+          }
+        }
+      };
+
+      void drain();
+    },
+    [manga, useLazyGasPaging, fetchPagesBatch],
   );
 
   useEffect(() => {
+    activeSessionIdRef.current += 1;
+    pendingQueueRef.current = [];
+    queuedOrActiveRef.current = new Set();
+    processingQueueRef.current = false;
     exportAbortRef.current?.abort();
     setExporting(false);
     setExportProgress(null);
@@ -224,11 +319,14 @@ export function MangaReader({
     setCdnLoadedUrls({});
     setCdnErrorUrls({});
     setRetryCounts({});
+    setFailedPages({});
+    failedPagesRef.current = {};
 
     if (!manga) {
       setPageImages({});
       pageImagesRef.current = {};
       setCurrentPageIndex(0);
+      setLoadingRemaining(false);
       return;
     }
 
@@ -255,6 +353,14 @@ export function MangaReader({
       return;
     }
 
+    // In GAS non-Cloudflare mode, fetch an initial window of 12 pages and load the rest on scroll/page navigation
+    // so opening a long gallery does not immediately exhaust daily UrlFetchApp quota.
+    if (useLazyGasPaging) {
+      setLoadingRemaining(false);
+      enqueueGasPageUrls(remainingUrls.slice(0, 12));
+      return;
+    }
+
     let cancelled = false;
     setLoadingRemaining(true);
 
@@ -268,15 +374,6 @@ export function MangaReader({
           validImages = await fetchPagesBatch(batch, manga.referer || 'https://momon-ga.com/');
         } catch {
           validImages = [];
-        }
-        if (!cancelled && validImages.length === 0 && batch.length > 0) {
-          await new Promise((r) => setTimeout(r, 400));
-          if (cancelled) return;
-          try {
-            validImages = await fetchPagesBatch(batch, manga.referer || 'https://momon-ga.com/');
-          } catch {
-            validImages = [];
-          }
         }
         if (!cancelled && validImages.length > 0) {
           setPageImages((prev) => {
@@ -299,7 +396,54 @@ export function MangaReader({
     return () => {
       cancelled = true;
     };
-  }, [manga, useDirectCdnImages, fetchPagesBatch]);
+  }, [manga, useDirectCdnImages, useLazyGasPaging, fetchPagesBatch, enqueueGasPageUrls]);
+
+  useEffect(() => {
+    if (!manga || !useLazyGasPaging || viewMode !== 'single') return;
+    const windowUrls = manga.pageUrls.slice(
+      currentPageIndex,
+      Math.min(manga.pageUrls.length, currentPageIndex + 6),
+    );
+    if (windowUrls.length > 0) {
+      enqueueGasPageUrls(windowUrls);
+    }
+  }, [manga, useLazyGasPaging, viewMode, currentPageIndex, enqueueGasPageUrls]);
+
+  useEffect(() => {
+    if (!manga || !useLazyGasPaging || viewMode !== 'scroll') return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      enqueueGasPageUrls(manga.pageUrls);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visibleIndices: number[] = [];
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const idxAttr = (entry.target as HTMLElement).dataset.pageIdx;
+          if (idxAttr !== undefined) {
+            const idx = Number.parseInt(idxAttr, 10);
+            if (!Number.isNaN(idx)) visibleIndices.push(idx);
+          }
+        }
+        if (visibleIndices.length > 0) {
+          const minIdx = Math.min(...visibleIndices);
+          const maxIdx = Math.max(...visibleIndices);
+          enqueueGasPageUrls(
+            manga.pageUrls.slice(minIdx, Math.min(manga.pageUrls.length, maxIdx + 6)),
+          );
+        }
+      },
+      { rootMargin: '900px 0px' },
+    );
+
+    const nodes = container.querySelectorAll('[data-page-idx]');
+    nodes.forEach((node) => observer.observe(node));
+    return () => observer.disconnect();
+  }, [manga, useLazyGasPaging, viewMode, enqueueGasPageUrls]);
 
   useEffect(() => {
     return () => {
@@ -326,6 +470,14 @@ export function MangaReader({
         return;
       }
 
+      setFailedPages((prev) => {
+        if (!prev[pageUrl]) return prev;
+        const copy = { ...prev };
+        delete copy[pageUrl];
+        failedPagesRef.current = copy;
+        return copy;
+      });
+
       try {
         const validImages = await fetchPagesBatch(
           [pageUrl],
@@ -338,9 +490,19 @@ export function MangaReader({
             pageImagesRef.current = next;
             return next;
           });
+        } else {
+          setFailedPages((prev) => {
+            const next = { ...prev, [pageUrl]: true };
+            failedPagesRef.current = next;
+            return next;
+          });
         }
       } catch {
-        // ignore retry error
+        setFailedPages((prev) => {
+          const next = { ...prev, [pageUrl]: true };
+          failedPagesRef.current = next;
+          return next;
+        });
       }
     },
     [useDirectCdnImages, fetchPagesBatch, manga],
@@ -549,8 +711,11 @@ export function MangaReader({
     if (!useDirectCdnImages) return '';
     return getCdnPageUrl(pageUrl, mangaReferer, retryCounts[pageUrl] ?? 0);
   };
-  const hasPageFailed = (pageUrl: string): boolean =>
-    !pageImages[pageUrl] && useDirectCdnImages && Boolean(cdnErrorUrls[pageUrl]);
+  const hasPageFailed = (pageUrl: string): boolean => {
+    if (pageImages[pageUrl]) return false;
+    if (useDirectCdnImages) return Boolean(cdnErrorUrls[pageUrl]);
+    return Boolean(failedPages[pageUrl]);
+  };
 
   const chapterIndex = chapterNav
     ? chapterNav.chapters.findIndex((c) => c.id === chapterNav.currentChapterId)
@@ -816,6 +981,7 @@ export function MangaReader({
         </div>
       ) : viewMode === 'scroll' ? (
         <div
+          ref={scrollContainerRef}
           className={`mx-auto space-y-2 ${
             widthMode === 'fit' ? 'max-w-3xl' : 'max-w-5xl'
           }`}
@@ -827,6 +993,7 @@ export function MangaReader({
             return (
               <div
                 key={pageUrl}
+                data-page-idx={idx}
                 className="overflow-hidden rounded-lg border border-zinc-800/70 bg-[#111520]"
               >
                 {imgSrc && !failed ? (

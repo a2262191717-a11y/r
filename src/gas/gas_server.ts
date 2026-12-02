@@ -14,6 +14,8 @@ import {
   fetchImagesAsBase64Batch,
   fetchTargetPage,
   getCfSessionForHost,
+  isQuotaCooldownActive,
+  isUrlFetchQuotaError,
 } from './gas_fetcher.ts';
 import type { FetchPageOptions } from './gas_fetcher.ts';
 import { GasScriptCache } from './gas_cache.ts';
@@ -81,6 +83,10 @@ const MAX_LOGIN_ATTEMPTS_PER_WINDOW = 12;
 
 const siteResponseCache = new GasScriptCache<Record<string, unknown>>('site_v1');
 const loginAttemptCache = new GasScriptCache<number[]>('login_rl_v1');
+const hlsManifestCache = new GasScriptCache<{
+  contentType: string;
+  bodyText: string;
+}>('hls_m3u8_v1');
 
 interface ParsedHlsVariant {
   label: string;
@@ -387,7 +393,7 @@ async function resolvePornhubDetailWithFallback(
   opts: FetchPageOptions,
 ) {
   let detail = parsePornhubDetailFromHtml(initialHtml, finalUrl);
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     const primary = detail.streams[0];
     if (!primary) break;
     if (!primary.url.includes('hv-h.phncdn.com')) break;
@@ -500,7 +506,7 @@ async function respondWithSiteCache(
           opts.cacheKey,
           outcome.payload,
           opts.ttlMs,
-          opts.staleGraceMs ?? opts.ttlMs * 6,
+          opts.staleGraceMs ?? 6 * 60 * 60 * 1000,
         );
       }
       return makeJsonResponse(200, {
@@ -612,8 +618,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
       query,
       {
         cacheKey: 'njavtv:genres',
-        ttlMs: 20 * 60 * 1000,
-        staleGraceMs: 2 * 60 * 60 * 1000,
+        ttlMs: 2 * 60 * 60 * 1000,
+        staleGraceMs: 6 * 60 * 60 * 1000,
         defaultError: 'ジャンルの取得に失敗しました',
       },
       async () => {
@@ -687,8 +693,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `njavtv:genre:${slug}:p${page}:s=${sort}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '動画一覧の取得に失敗しました',
         },
         async () => {
@@ -811,8 +817,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `njavtv:search:q=${q}:p${page}:s=${sort}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '検索に失敗しました',
         },
         async () => {
@@ -972,8 +978,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `missav:m=${mode}:slug=${rawSlug}:q=${q}:s=${sort}:p${page}`,
-          ttlMs: mode === 'genres' ? 10 * 60 * 1000 : 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: mode === 'genres' ? 2 * 60 * 60 * 1000 : 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'MissAV の取得に失敗しました',
         },
         async () => {
@@ -1074,8 +1080,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `twrank:period=${period}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'twrank.net の取得に失敗しました',
         },
         async () => {
@@ -1149,8 +1155,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `pornhub:q=${q}:s=${sort}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'Pornhub の取得に失敗しました',
         },
         async () => {
@@ -1229,8 +1235,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `momonga:list:cat=${category}:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'momon-ga の取得に失敗しました',
         },
         async () => {
@@ -1294,8 +1300,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `momonga:detail:${validated.toString()}`,
-          ttlMs: 15 * 60 * 1000,
-          staleGraceMs: 60 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '漫画ページの解析に失敗しました',
         },
         async () => {
@@ -1375,8 +1381,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `pashalism:list:cat=${category}:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'ぱしゃりずむの取得に失敗しました',
         },
         async () => {
@@ -1440,8 +1446,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `pashalism:detail:${validated.toString()}`,
-          ttlMs: 15 * 60 * 1000,
-          staleGraceMs: 60 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '記事画像の解析に失敗しました',
         },
         async () => {
@@ -1514,8 +1520,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `eropuru:list:${validated.toString()}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'エロプルの取得に失敗しました',
         },
         async () => {
@@ -1540,7 +1546,7 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
 
           const parsed = parseEropuruPageFromHtml(result.html, result.finalUrl, page);
           const [collectionsWithB64, itemsWithB64] = await Promise.all([
-            attachBase64Thumbnails(parsed.collections.slice(0, 36), 8, 'https://www.eropuru.com/'),
+            attachBase64Thumbnails(parsed.collections.slice(0, 18), 8, 'https://www.eropuru.com/'),
             attachBase64Thumbnails(parsed.items, 8, 'https://www.eropuru.com/'),
           ]);
 
@@ -1582,8 +1588,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `eropuru:detail:${validated.toString()}`,
-          ttlMs: 15 * 60 * 1000,
-          staleGraceMs: 60 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'エロプル画像の解析に失敗しました',
         },
         async () => {
@@ -1645,8 +1651,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
       query,
       {
         cacheKey: `hitomi:list:cat=${category}:q=${q}:p${page}`,
-        ttlMs: 5 * 60 * 1000,
-        staleGraceMs: 30 * 60 * 1000,
+        ttlMs: 20 * 60 * 1000,
+        staleGraceMs: 6 * 60 * 60 * 1000,
         defaultError: 'Hitomi.la の取得に失敗しました',
       },
       async () => {
@@ -1686,8 +1692,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
       query,
       {
         cacheKey: `hitomi:detail:${rawUrl}`,
-        ttlMs: 15 * 60 * 1000,
-        staleGraceMs: 60 * 60 * 1000,
+        ttlMs: 60 * 60 * 1000,
+        staleGraceMs: 6 * 60 * 60 * 1000,
         defaultError: 'Hitomi.la 作品の解析に失敗しました',
       },
       async () => {
@@ -1743,7 +1749,7 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `nukibooks:list:cat=${category}:t=${sortType}:q=${q}:p${page}`,
-          ttlMs: 10 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
           staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'NukiBooks の取得に失敗しました',
         },
@@ -1815,7 +1821,7 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `nukibooks:detail:${validated.toString()}`,
-          ttlMs: 20 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
           staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'NukiBooks 作品の解析に失敗しました',
         },
@@ -1880,8 +1886,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
       query,
       {
         cacheKey: `mangaraw:list:s=${sort}:g=${genre}:q=${q}:p${page}:inc=${includeGenres ? '1' : '0'}`,
-        ttlMs: 5 * 60 * 1000,
-        staleGraceMs: 30 * 60 * 1000,
+        ttlMs: 20 * 60 * 1000,
+        staleGraceMs: 6 * 60 * 60 * 1000,
         defaultError: 'MangaRaw の取得に失敗しました',
       },
       async () => {
@@ -1919,8 +1925,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
       query,
       {
         cacheKey: `mangaraw:manga:${id}`,
-        ttlMs: 10 * 60 * 1000,
-        staleGraceMs: 60 * 60 * 1000,
+        ttlMs: 30 * 60 * 1000,
+        staleGraceMs: 6 * 60 * 60 * 1000,
         defaultError: 'MangaRaw 作品情報の取得に失敗しました',
       },
       async () => {
@@ -1946,8 +1952,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
       query,
       {
         cacheKey: `mangaraw:chapter:${chapterId}`,
-        ttlMs: 20 * 60 * 1000,
-        staleGraceMs: 2 * 60 * 60 * 1000,
+        ttlMs: 60 * 60 * 1000,
+        staleGraceMs: 6 * 60 * 60 * 1000,
         defaultError: 'MangaRaw チャプターの解析に失敗しました',
       },
       async () => {
@@ -1979,8 +1985,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `xvideos:list:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'XVideos の取得に失敗しました',
         },
         async () => {
@@ -2054,8 +2060,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `jable:list:q=${q}:p${page}:cred=${hasDirectCreds ? '1' : '0'}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'Jable.tv の取得に失敗しました',
         },
         async () => {
@@ -2147,8 +2153,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `xszav:list:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'XSZ-AV の取得に失敗しました',
         },
         async () => {
@@ -2244,8 +2250,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `nijigazo:list:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '虹画像の取得に失敗しました',
         },
         async () => {
@@ -2309,8 +2315,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `nijigazo:detail:${validated.toString()}`,
-          ttlMs: 15 * 60 * 1000,
-          staleGraceMs: 60 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '虹画像ページの解析に失敗しました',
         },
         async () => {
@@ -2379,8 +2385,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `hken:list:m=${mode}:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'エチケンの取得に失敗しました',
         },
         async () => {
@@ -2467,8 +2473,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `hken:detail:${validated.toString()}`,
-          ttlMs: 20 * 60 * 1000,
-          staleGraceMs: 2 * 60 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'エチケン作品の解析に失敗しました',
         },
         async () => {
@@ -2562,8 +2568,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `minh:list:c=${category}:q=${q}:p${page}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
+          ttlMs: 20 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: 'min-h.com の取得に失敗しました',
         },
         async () => {
@@ -2632,8 +2638,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `minh:detail:${validated.toString()}`,
-          ttlMs: 20 * 60 * 1000,
-          staleGraceMs: 2 * 60 * 60 * 1000,
+          ttlMs: 60 * 60 * 1000,
+          staleGraceMs: 6 * 60 * 60 * 1000,
           defaultError: '記事の解析に失敗しました',
         },
         async () => {
@@ -2764,8 +2770,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `video:site=${site}:url=${targetUrl}${credSuffix}`,
-          ttlMs: 3 * 60 * 1000,
-          staleGraceMs: 15 * 60 * 1000,
+          ttlMs: 15 * 60 * 1000,
+          staleGraceMs: 4 * 60 * 60 * 1000,
           defaultError: '動画ページの解析に失敗しました',
         },
         async () => {
@@ -2788,16 +2794,17 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
               : await fetchTargetPage(targetUrl, opts);
 
           if (!result.ok) {
-            if (isMissavTarget || isNjavTarget || isJableTarget || isXszavTarget) {
+            if (
+              !isUrlFetchQuotaError(result.error || '') &&
+              !isQuotaCooldownActive() &&
+              (isMissavTarget || isNjavTarget || isJableTarget || isXszavTarget)
+            ) {
               const slugCandidate = rawSlug || targetUrl.split('/').filter(Boolean).pop() || '';
               const code = extractVideoCode(slugCandidate);
 
-              const njavMirrorUrl = `https://njavtv.com/ja/${encodeURIComponent(code.toLowerCase())}`;
-              const [meta, avRes, njavMirrorRes, javggRes] = await Promise.all([
+              const [meta, avRes] = await Promise.all([
                 lookupMissavMetaViaRecombee(slugCandidate),
                 resolveStreamsVia123av(slugCandidate, bridgeFetchText),
-                isMissavTarget ? fetchTargetPage(njavMirrorUrl, opts) : Promise.resolve(null),
-                resolveStreamsViaJavgg(slugCandidate, bridgeFetchText),
               ]);
 
               const mergedStreams: ExtractedStream[] = [];
@@ -2807,17 +2814,29 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
                 }
               }
               let mirrorDetail: ExtractedVideoDetail | null = null;
-              if (njavMirrorRes && njavMirrorRes.ok) {
-                mirrorDetail = extractStreamsFromHtml(njavMirrorRes.html, njavMirrorRes.finalUrl);
-                for (const s of mirrorDetail.streams) {
-                  if (!mergedStreams.some((existing) => existing.url === s.url)) {
-                    mergedStreams.push(s);
+              if (mergedStreams.length === 0 && isMissavTarget && !isQuotaCooldownActive()) {
+                const njavMirrorUrl = `https://njavtv.com/ja/${encodeURIComponent(code.toLowerCase())}`;
+                const njavMirrorRes = await fetchTargetPage(njavMirrorUrl, opts);
+                if (njavMirrorRes && njavMirrorRes.ok) {
+                  mirrorDetail = extractStreamsFromHtml(njavMirrorRes.html, njavMirrorRes.finalUrl);
+                  for (const s of mirrorDetail.streams) {
+                    if (!mergedStreams.some((existing) => existing.url === s.url)) {
+                      mergedStreams.push(s);
+                    }
                   }
                 }
               }
-              for (const s of javggRes.streams) {
-                if (!mergedStreams.some((existing) => existing.url === s.url)) {
-                  mergedStreams.push(s);
+
+              let javggRes: Awaited<ReturnType<typeof resolveStreamsViaJavgg>> = {
+                streams: [],
+                detailFromJavgg: {},
+              };
+              if (mergedStreams.length === 0 && !isQuotaCooldownActive()) {
+                javggRes = await resolveStreamsViaJavgg(slugCandidate, bridgeFetchText);
+                for (const s of javggRes.streams) {
+                  if (!mergedStreams.some((existing) => existing.url === s.url)) {
+                    mergedStreams.push(s);
+                  }
                 }
               }
 
@@ -2974,8 +2993,8 @@ export async function gasApiDispatch(req: GasApiRequest): Promise<GasApiResponse
         query,
         {
           cacheKey: `hls-variants:${validated.toString()}:${validatedRef ?? ''}`,
-          ttlMs: 2 * 60 * 1000,
-          staleGraceMs: 5 * 60 * 1000,
+          ttlMs: 10 * 60 * 1000,
+          staleGraceMs: 30 * 60 * 1000,
           defaultError: 'バリアント取得エラー',
         },
         async () => {
@@ -3162,13 +3181,29 @@ export async function gasHlsProxy(req: GasHlsProxyRequest): Promise<GasHlsProxyR
     await validateExternalUrl(targetRaw);
     const validatedRef = refRaw ? (await validateExternalUrl(refRaw)).origin + '/' : undefined;
     const ua = String(req?.ua ?? '').trim() || DEFAULT_USER_AGENT;
+    const rangeVal = req?.range && String(req.range).trim() ? String(req.range).trim() : '';
+    const isLikelyManifest = !rangeVal && targetRaw.toLowerCase().includes('.m3u8');
+    const manifestCacheKey = isLikelyManifest ? `${targetRaw}|${validatedRef ?? ''}` : '';
+    if (manifestCacheKey) {
+      const cachedManifest = hlsManifestCache.get(manifestCacheKey);
+      if (cachedManifest?.fresh) {
+        return {
+          ok: true,
+          status: 200,
+          contentType: cachedManifest.value.contentType,
+          isM3u8: true,
+          bodyText: cachedManifest.value.bodyText,
+        };
+      }
+    }
+
     const reqHeaders: Record<string, string> = {
       'User-Agent': ua,
       Accept: '*/*',
     };
     applyStreamHostHeaders(reqHeaders, targetRaw, validatedRef);
-    if (req?.range && String(req.range).trim()) {
-      reqHeaders.Range = String(req.range).trim();
+    if (rangeVal) {
+      reqHeaders.Range = rangeVal;
     }
 
     const upstream = await bridgeFetchBinary(targetRaw, reqHeaders, {
@@ -3182,7 +3217,7 @@ export async function gasHlsProxy(req: GasHlsProxyRequest): Promise<GasHlsProxyR
         status: upstream.status || 502,
         contentType: 'text/plain',
         isM3u8: false,
-        error: `Upstream error: HTTP ${upstream.status}`,
+        error: upstream.error || `Upstream error: HTTP ${upstream.status}`,
       };
     }
 
@@ -3207,10 +3242,19 @@ export async function gasHlsProxy(req: GasHlsProxyRequest): Promise<GasHlsProxyR
         };
       }
       const rewritten = rewriteM3u8Manifest(text, upstream.finalUrl, validatedRef);
+      const m3u8Type = 'application/vnd.apple.mpegurl; charset=utf-8';
+      if (!rangeVal) {
+        hlsManifestCache.set(
+          `${targetRaw}|${validatedRef ?? ''}`,
+          { contentType: m3u8Type, bodyText: rewritten },
+          120 * 1000,
+          300 * 1000,
+        );
+      }
       return {
         ok: true,
         status: 200,
-        contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
+        contentType: m3u8Type,
         isM3u8: true,
         bodyText: rewritten,
       };
