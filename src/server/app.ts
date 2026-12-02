@@ -408,6 +408,7 @@ function isCdnModeRequest(req: Request): boolean {
 }
 
 const DEFAULT_NUKIBOOKS_WORKER_URL = 'https://nuki.a226219171717.workers.dev';
+const DEFAULT_NIJIGAZO_WORKER_URL = 'https://niji.a226219171717.workers.dev';
 
 function normalizeCdnBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -425,7 +426,7 @@ function resolveNukibooksWorkerBase(): string {
 
 function resolveNijigazoWorkerBase(): string {
   const raw = (process.env.NIJIGAZO_WORKER_URL || '').trim();
-  return normalizeCdnBaseUrl(raw);
+  return normalizeCdnBaseUrl(raw || DEFAULT_NIJIGAZO_WORKER_URL);
 }
 
 function buildWorkerForwardHeaders(req: Request): Record<string, string> {

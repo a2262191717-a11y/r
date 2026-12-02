@@ -10,9 +10,9 @@ export const DEFAULT_NUKIBOOKS_WORKER_BASE = normalizeApiBase(
     : '') || 'https://nuki.a226219171717.workers.dev',
 );
 export const DEFAULT_NIJIGAZO_WORKER_BASE = normalizeApiBase(
-  typeof import.meta !== 'undefined' && import.meta.env
+  (typeof import.meta !== 'undefined' && import.meta.env
     ? String(import.meta.env.VITE_NIJIGAZO_WORKER_URL ?? '')
-    : '',
+    : '') || 'https://niji.a226219171717.workers.dev',
 );
 
 export function normalizeApiBase(raw: string): string {

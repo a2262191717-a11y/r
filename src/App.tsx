@@ -343,7 +343,7 @@ export default function App() {
               ...prev,
               cdnBaseUrl: prev.cdnBaseUrl || serverCdn,
               nukibooksWorkerUrl: serverNukiWorker || prev.nukibooksWorkerUrl,
-              nijigazoWorkerUrl: prev.nijigazoWorkerUrl || serverNijiWorker,
+              nijigazoWorkerUrl: serverNijiWorker || prev.nijigazoWorkerUrl,
             }));
           }
         },
@@ -2579,7 +2579,7 @@ export default function App() {
                     onChange={(e) =>
                       setConfig((prev) => ({ ...prev, nijigazoWorkerUrl: e.target.value }))
                     }
-                    placeholder="https://streamlens-nijigazo.your-subdomain.workers.dev"
+                    placeholder="https://niji.a226219171717.workers.dev"
                     className="flex-1 min-w-[240px] rounded-lg border border-zinc-800 bg-[#0A0D14] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                   />
                   {config.nijigazoWorkerUrl && (
