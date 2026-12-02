@@ -1,7 +1,0 @@
-name = "streamlens-nijigazo"
-main = "nijigazo-worker.js"
-compatibility_date = "2026-01-01"
-
-[vars]
-# Optional FlareSolverr endpoint if needed
-# FLARESOLVERR_URL = "https://your-flaresolverr.example.com/v1"

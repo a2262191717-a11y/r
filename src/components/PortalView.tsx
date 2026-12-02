@@ -2,7 +2,7 @@ import type { ActiveTab, SiteId } from '../types';
 
 interface PortalSiteCard {
   id: string;
-  category: 'VIDEO' | 'MANGA' | 'IMAGE' | 'NOVEL' | 'TOOL';
+  category: 'VIDEO' | 'MANGA' | 'IMAGE' | 'NOVEL' | 'SHARE' | 'TOOL';
   name: string;
   description: string;
   siteId?: SiteId;
@@ -49,14 +49,6 @@ const PORTAL_CARDS: PortalSiteCard[] = [
     description:
       'twrank.net のTwitter動画保存ランキング（日間・週間・月間・新着）をそのまま再生・保存できます。',
     siteId: 'twrank',
-  },
-  {
-    id: 'nijigazo',
-    category: 'IMAGE',
-    name: '虹画像',
-    description:
-      'niji-gazo.com の動画ストリーム再生および記事内画像のBase64ギャラリー閲覧に対応しています。',
-    siteId: 'nijigazo',
   },
   {
     id: 'momonga',
@@ -137,6 +129,14 @@ const PORTAL_CARDS: PortalSiteCard[] = [
     description:
       'njavtv.com のジャンル一覧・作品検索・HLS抽出およびMP4バックグラウンドキューを利用できます。',
     siteId: 'njavtv',
+  },
+  {
+    id: 'okazu',
+    category: 'SHARE',
+    name: 'おかず共有',
+    description:
+      '画像・漫画・文章・動画をタイトル付きで投稿・共有できます（1年間保存・コメント・専用検索対応）。',
+    tabTarget: 'okazu',
   },
 ];
 

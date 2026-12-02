@@ -863,8 +863,6 @@ export const DEFAULT_ALLOWED_SITE_HOSTS = [
   'jp.xsz-av.com',
   'xsz-av.com',
   'www.xsz-av.com',
-  'niji-gazo.com',
-  'www.niji-gazo.com',
   'h-ken.net',
   'www.h-ken.net',
   'min-h.com',

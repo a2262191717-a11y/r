@@ -33,8 +33,6 @@ import {
   parseMinhListFromHtml,
   parseMomongaDetailFromHtml,
   parseMomongaListFromHtml,
-  parseNijigazoDetailFromHtml,
-  parseNijigazoListFromHtml,
   parseNukibooksDetailFromHtml,
   parseNukibooksListFromHtml,
   parsePashalismDetailFromHtml,
@@ -87,11 +85,23 @@ import {
   fetchMangarawGenres,
   fetchMangarawMangaInfo,
 } from './mangaraw_resolver.ts';
+import {
+  abortOkazuUpload,
+  addOkazuCommentInStore,
+  appendOkazuUploadChunk,
+  beginOkazuUpload,
+  completeOkazuUpload,
+  createOkazuPostInStore,
+  getOkazuFileForServing,
+  getOkazuPostFromStore,
+  listOkazuPostsFromStore,
+} from './okazu_store.ts';
 
 const DEFAULT_PASSWORD_HASH =
   'pbkdf2$10000$0f7087c41865c3fd0a1f2cc71db094c8$e36f11398ad5e3153e16e6e6d0485cf3c4c37a93f7d612c64afe8a992058a02a';
-const ACTIVE_PASSWORD_HASH =
-  (process.env.APP_PASSWORD_HASH || '').trim() || DEFAULT_PASSWORD_HASH;
+function getActivePasswordHash(): string {
+  return (process.env.APP_PASSWORD_HASH || '').trim() || DEFAULT_PASSWORD_HASH;
+}
 const SESSION_SECRET =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
@@ -188,6 +198,13 @@ function extractTokenFromReq(req: Request): string {
   if (auth.toLowerCase().startsWith('bearer ')) {
     return auth.slice(7).trim();
   }
+  if (
+    (req.method === 'GET' || req.method === 'HEAD') &&
+    req.path.startsWith('/okazu/files/') &&
+    typeof req.query.token === 'string'
+  ) {
+    return req.query.token.trim();
+  }
   return '';
 }
 
@@ -238,9 +255,6 @@ function applyStreamHostHeaders(
     } else if (targetHost.includes('xsz-av.com')) {
       headers.Referer = 'https://jp.xsz-av.com/';
       headers.Origin = 'https://jp.xsz-av.com';
-    } else if (targetHost.includes('niji-gazo.com')) {
-      headers.Referer = 'https://niji-gazo.com/';
-      headers.Origin = 'https://niji-gazo.com';
     } else if (
       targetHost.includes('f4splay') ||
       targetHost.includes('f4stream') ||
@@ -408,7 +422,6 @@ function isCdnModeRequest(req: Request): boolean {
 }
 
 const DEFAULT_NUKIBOOKS_WORKER_URL = 'https://nuki.a226219171717.workers.dev';
-const DEFAULT_NIJIGAZO_WORKER_URL = 'https://niji.a226219171717.workers.dev';
 
 function normalizeCdnBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -422,11 +435,6 @@ function normalizeCdnBaseUrl(raw: string): string {
 function resolveNukibooksWorkerBase(): string {
   const raw = (process.env.NUKIBOOKS_WORKER_URL || '').trim();
   return normalizeCdnBaseUrl(raw || DEFAULT_NUKIBOOKS_WORKER_URL);
-}
-
-function resolveNijigazoWorkerBase(): string {
-  const raw = (process.env.NIJIGAZO_WORKER_URL || '').trim();
-  return normalizeCdnBaseUrl(raw || DEFAULT_NIJIGAZO_WORKER_URL);
 }
 
 function buildWorkerForwardHeaders(req: Request): Record<string, string> {
@@ -592,7 +600,6 @@ export function createApiApp(): express.Express {
       hasServerFlareSolverr: Boolean(process.env.FLARESOLVERR_URL?.trim()),
       cdnBaseUrl: normalizeCdnBaseUrl(process.env.CDN_BASE_URL || ''),
       nukibooksWorkerUrl: resolveNukibooksWorkerBase(),
-      nijigazoWorkerUrl: resolveNijigazoWorkerBase(),
       isRender: Boolean(process.env.RENDER),
     });
   });
@@ -609,7 +616,7 @@ export function createApiApp(): express.Express {
       typeof (req.body as { password?: unknown })?.password === 'string'
         ? (req.body as { password: string }).password
         : '';
-    if (!password || !verifyPasswordHash(password, ACTIVE_PASSWORD_HASH)) {
+    if (!password || !verifyPasswordHash(password, getActivePasswordHash())) {
       recordFailedLogin(ip);
       res.status(401).json({ ok: false, error: 'パスワードが正しくありません。' });
       return;
@@ -2341,203 +2348,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 12. 虹画像 (https://niji-gazo.com/)
-  app.get('/api/sites/nijigazo/list', async (req: Request, res: Response) => {
-    try {
-      const q = String(req.query.q ?? '').trim();
-      const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
-      const cdnMode = isCdnModeRequest(req);
-
-      let targetUrl =
-        page > 1 ? `https://niji-gazo.com/page/${page}/` : 'https://niji-gazo.com/';
-      if (q) {
-        const u = new URL(
-          page > 1 ? `https://niji-gazo.com/page/${page}/` : 'https://niji-gazo.com/',
-        );
-        u.searchParams.set('s', q);
-        targetUrl = u.toString();
-      }
-
-      const nijigazoWorkerBase = resolveNijigazoWorkerBase();
-      if (nijigazoWorkerBase) {
-        try {
-          const workerParams = new URLSearchParams({ page: String(page) });
-          if (q) workerParams.set('q', q);
-          if (String(req.query.refresh ?? '') === '1') workerParams.set('refresh', '1');
-          const workerRes = await fetch(
-            `${nijigazoWorkerBase}/api/cf/nijigazo/list?${workerParams.toString()}`,
-            {
-              method: 'GET',
-              headers: buildWorkerForwardHeaders(req),
-              signal: AbortSignal.timeout(20000),
-            },
-          );
-          const workerJson = (await workerRes.json()) as Record<string, unknown>;
-          if (workerRes.ok && typeof workerJson?.ok === 'boolean') {
-            res.json(workerJson);
-            return;
-          }
-        } catch {
-          // Fall back to direct origin fetch if worker is unreachable
-        }
-      }
-
-      await respondWithSiteCache(
-        req,
-        res,
-        {
-          cacheKey: `nijigazo:list:q=${q}:p${page}${cdnMode ? ':cdn=1' : ''}`,
-          ttlMs: 5 * 60 * 1000,
-          staleGraceMs: 30 * 60 * 1000,
-          defaultError: '虹画像の取得に失敗しました',
-        },
-        async () => {
-          const opts = readFetcherOptions(req);
-          const result = await fetchTargetPage(targetUrl, {
-            ...opts,
-            allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
-          });
-
-          if (result.ok) {
-            const parsed = parseNijigazoListFromHtml(result.html, page);
-            const items = cdnMode
-              ? parsed.items
-              : await attachBase64Thumbnails(parsed.items, 8, 'https://niji-gazo.com/');
-            return {
-              ok: true,
-              skipCache: items.length === 0 && !q,
-              payload: {
-                ok: true,
-                viaFlareSolverr: result.viaFlareSolverr,
-                items,
-                pagination: parsed.pagination,
-              },
-            };
-          }
-
-          return {
-            ok: false,
-            status: 200,
-            payload: {
-              ok: false,
-              cloudflareBlocked: result.cloudflareBlocked,
-              error: result.error,
-              targetUrl,
-            },
-          };
-        },
-      );
-    } catch (err) {
-      res.status(400).json({
-        ok: false,
-        error: err instanceof Error ? err.message : '虹画像の取得に失敗しました',
-      });
-    }
-  });
-
-  app.get('/api/sites/nijigazo/detail', async (req: Request, res: Response) => {
-    try {
-      const rawUrl = String(req.query.url ?? '').trim();
-      const cdnMode = isCdnModeRequest(req);
-      if (!rawUrl) {
-        res.status(400).json({ ok: false, error: '記事 URL を指定してください' });
-        return;
-      }
-      const validated = await validateExternalUrl(rawUrl, {
-        allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
-        requireHttps: true,
-      });
-
-      const nijigazoWorkerBase = resolveNijigazoWorkerBase();
-      if (nijigazoWorkerBase) {
-        try {
-          const workerParams = new URLSearchParams({ url: validated.toString() });
-          if (String(req.query.refresh ?? '') === '1') workerParams.set('refresh', '1');
-          const workerRes = await fetch(
-            `${nijigazoWorkerBase}/api/cf/nijigazo/detail?${workerParams.toString()}`,
-            {
-              method: 'GET',
-              headers: buildWorkerForwardHeaders(req),
-              signal: AbortSignal.timeout(25000),
-            },
-          );
-          const workerJson = (await workerRes.json()) as Record<string, unknown>;
-          if (workerRes.ok && typeof workerJson?.ok === 'boolean') {
-            res.json(workerJson);
-            return;
-          }
-        } catch {
-          // Fall back to direct origin fetch if worker is unreachable
-        }
-      }
-
-      await respondWithSiteCache(
-        req,
-        res,
-        {
-          cacheKey: `nijigazo:detail:${validated.toString()}${cdnMode ? ':cdn=1' : ''}`,
-          ttlMs: 15 * 60 * 1000,
-          staleGraceMs: 60 * 60 * 1000,
-          defaultError: '虹画像ページの解析に失敗しました',
-        },
-        async () => {
-          const opts = readFetcherOptions(req);
-          const result = await fetchTargetPage(validated.toString(), {
-            ...opts,
-            allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
-          });
-
-          if (!result.ok) {
-            return {
-              ok: false,
-              status: 200,
-              payload: {
-                ok: false,
-                cloudflareBlocked: result.cloudflareBlocked,
-                error: result.error,
-                targetUrl: validated.toString(),
-              },
-            };
-          }
-
-          const detail = parseNijigazoDetailFromHtml(result.html, result.finalUrl);
-          if (!cdnMode && detail.video.poster) {
-            const posterB64 = await fetchImageAsBase64(detail.video.poster, 'https://niji-gazo.com/');
-            if (posterB64) detail.video.poster = posterB64;
-          }
-          const initialImages = cdnMode
-            ? []
-            : await fetchImagesAsBase64Batch(
-                detail.manga.pageUrls.slice(0, 18),
-                'https://niji-gazo.com/',
-                8,
-              );
-
-          return {
-            ok: true,
-            skipCache: detail.video.streams.length === 0 && detail.manga.pageUrls.length === 0,
-            payload: {
-              ok: true,
-              mode: detail.mode,
-              video: detail.video,
-              manga: {
-                ...detail.manga,
-                referer: 'https://niji-gazo.com/',
-                initialImages,
-              },
-            },
-          };
-        },
-      );
-    } catch (err) {
-      res.status(400).json({
-        ok: false,
-        error: err instanceof Error ? err.message : '虹画像ページの解析に失敗しました',
-      });
-    }
-  });
-
-  // 13. エチケン (https://www.h-ken.net/txt/)
+  // 12. エチケン (https://www.h-ken.net/txt/)
   app.get('/api/sites/hken/list', async (req: Request, res: Response) => {
     try {
       const mode = String(req.query.mode ?? 'new').trim();
@@ -2887,32 +2698,9 @@ export function createApiApp(): express.Express {
       }
 
       const workerBase = resolveNukibooksWorkerBase();
-      const nijigazoWorkerBase = resolveNijigazoWorkerBase();
       if (workerBase && referer.includes('nukibooks.com')) {
         try {
           const workerRes = await fetch(`${workerBase}/api/cf/nukibooks/pages`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...buildWorkerForwardHeaders(req),
-            },
-            body: JSON.stringify({ urls: safeUrls, referer }),
-            signal: AbortSignal.timeout(25000),
-          });
-          const workerJson = (await workerRes.json()) as {
-            ok?: boolean;
-            images?: Array<{ url: string; base64: string }>;
-          };
-          if (workerRes.ok && workerJson?.ok && Array.isArray(workerJson.images)) {
-            res.json({ ok: true, images: workerJson.images });
-            return;
-          }
-        } catch {
-          // Fall back to direct batch fetch if worker is unreachable
-        }
-      } else if (nijigazoWorkerBase && referer.includes('niji-gazo.com')) {
-        try {
-          const workerRes = await fetch(`${nijigazoWorkerBase}/api/cf/nijigazo/pages`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -3138,9 +2926,6 @@ export function createApiApp(): express.Express {
           } else if (finalHost.includes('xsz-av.com')) {
             detail = parseXszavDetailFromHtml(result.html, result.finalUrl);
             imgReferer = 'https://jp.xsz-av.com/';
-          } else if (finalHost.includes('niji-gazo.com')) {
-            detail = parseNijigazoDetailFromHtml(result.html, result.finalUrl).video;
-            imgReferer = 'https://niji-gazo.com/';
           } else if (finalHost.includes('twrank.net')) {
             detail = parseTwrankDetailFromHtml(result.html, result.finalUrl);
             imgReferer = 'https://twrank.net/';
@@ -3611,7 +3396,6 @@ export function createApiApp(): express.Express {
         else if (h.includes('xvideos')) referer = 'https://www.xvideos.com/';
         else if (h.includes('jable')) referer = 'https://jable.tv/';
         else if (h.includes('xsz-av')) referer = 'https://jp.xsz-av.com/';
-        else if (h.includes('niji-gazo')) referer = 'https://niji-gazo.com/';
         else if (h.includes('h-ken.net')) referer = 'https://www.h-ken.net/';
         else if (h.includes('min-h.com')) referer = 'https://min-h.com/';
         else if (h.includes('phncdn') || h.includes('pornhub'))
@@ -3697,6 +3481,215 @@ export function createApiApp(): express.Express {
   app.get('/api/image-proxy', handleCdnImageProxy);
   app.get('/api/cdn/image.:ext', handleCdnImageProxy);
   app.get('/api/cdn/manga/:filename', handleCdnImageProxy);
+
+  // =========================================================================
+  // おかず共有 (Okazu Share: 画像 / 漫画 / 文章 / 動画・1年保存・コメント・専用検索)
+  // =========================================================================
+  app.post('/api/okazu/upload/begin', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        fileSize?: unknown;
+      };
+      const result = await beginOkazuUpload({
+        fileName: body.fileName,
+        mimeType: body.mimeType,
+        fileSize: body.fileSize,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'アップロード開始に失敗しました',
+      });
+    }
+  });
+
+  app.post('/api/okazu/upload/chunk', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        uploadId?: unknown;
+        index?: unknown;
+        dataBase64?: unknown;
+      };
+      const result = await appendOkazuUploadChunk({
+        uploadId: body.uploadId,
+        index: body.index,
+        dataBase64: body.dataBase64,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'チャンク送信に失敗しました',
+      });
+    }
+  });
+
+  app.post('/api/okazu/upload/complete', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { uploadId?: unknown };
+      const file = await completeOkazuUpload({ uploadId: body.uploadId });
+      res.json({ ok: true, file });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'アップロード完了処理に失敗しました',
+      });
+    }
+  });
+
+  app.post('/api/okazu/upload/abort', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { uploadId?: unknown };
+      await abortOkazuUpload({ uploadId: body.uploadId });
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: true });
+    }
+  });
+
+  app.get('/api/okazu/posts', async (req: Request, res: Response) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const category = typeof req.query.category === 'string' ? req.query.category : '';
+      const sort = typeof req.query.sort === 'string' ? req.query.sort : '';
+      const page = Number(req.query.page) || 1;
+      const limit = Number(req.query.limit) || 18;
+      const result = await listOkazuPostsFromStore({ q, category, sort, page, limit });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '投稿一覧の取得に失敗しました',
+      });
+    }
+  });
+
+  app.post('/api/okazu/posts', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        category?: unknown;
+        title?: unknown;
+        body?: unknown;
+        fileIds?: unknown;
+      };
+      const post = await createOkazuPostInStore({
+        category: body.category,
+        title: body.title,
+        body: body.body,
+        fileIds: body.fileIds,
+      });
+      res.status(201).json({ ok: true, post });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '投稿の作成に失敗しました',
+      });
+    }
+  });
+
+  app.get('/api/okazu/posts/:id', async (req: Request, res: Response) => {
+    try {
+      const post = await getOkazuPostFromStore(req.params.id);
+      if (!post) {
+        res.status(404).json({ ok: false, error: '投稿が見つからないか保存期限を過ぎています' });
+        return;
+      }
+      res.json({ ok: true, post });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '投稿の取得に失敗しました',
+      });
+    }
+  });
+
+  app.post('/api/okazu/posts/:id/comments', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { author?: unknown; body?: unknown };
+      const result = await addOkazuCommentInStore({
+        postId: req.params.id,
+        author: body.author,
+        body: body.body,
+      });
+      res.status(201).json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'コメントの投稿に失敗しました',
+      });
+    }
+  });
+
+  app.get('/api/okazu/files/:id', async (req: Request, res: Response) => {
+    try {
+      const fileInfo = await getOkazuFileForServing(req.params.id);
+      if (!fileInfo) {
+        res.status(404).json({ ok: false, error: 'ファイルが見つからないか保存期限を過ぎています' });
+        return;
+      }
+
+      if (req.query.format === 'base64') {
+        const buf = await fs.promises.readFile(fileInfo.filePath);
+        res.json({
+          ok: true,
+          mimeType: fileInfo.mimeType,
+          fileName: fileInfo.fileName,
+          dataUrl: `data:${fileInfo.mimeType};base64,${buf.toString('base64')}`,
+        });
+        return;
+      }
+
+      const total = fileInfo.sizeBytes;
+      const encodedName = encodeURIComponent(fileInfo.fileName);
+      res.setHeader('Content-Type', fileInfo.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && total > 0) {
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (!m) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        let start = m[1] ? Number.parseInt(m[1], 10) : 0;
+        let end = m[2] ? Number.parseInt(m[2], 10) : total - 1;
+        if (!m[1] && m[2]) {
+          const suffix = Number.parseInt(m[2], 10);
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        }
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          end >= total ||
+          start > end
+        ) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(fileInfo.filePath, { start, end }).pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(total));
+      fs.createReadStream(fileInfo.filePath).pipe(res);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'ファイルの配信に失敗しました',
+      });
+    }
+  });
 
   return app;
 }

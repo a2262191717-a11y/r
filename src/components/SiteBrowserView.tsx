@@ -291,7 +291,6 @@ const SITE_TABS: Array<{ id: SiteId; label: string }> = [
   { id: 'mangaraw', label: 'MangaRaw' },
   { id: 'pashalism', label: 'ぱしゃりずむ' },
   { id: 'eropuru', label: 'エロプル' },
-  { id: 'nijigazo', label: '虹画像' },
   { id: 'hken', label: 'エチケン' },
   { id: 'minh', label: 'min-h' },
   { id: 'pornhub', label: 'Pornhub' },
@@ -435,13 +434,6 @@ interface SiteBrowserViewProps {
   xszavPagination: PaginationInfo;
   loadingXszav: boolean;
   onLoadXszav: (opts: { q?: string; page?: number; refresh?: boolean }) => void;
-  // nijigazo
-  nijigazoQuery: string;
-  nijigazoItems: MangaCardItem[];
-  nijigazoPagination: PaginationInfo;
-  loadingNijigazo: boolean;
-  onLoadNijigazo: (opts: { q?: string; page?: number; refresh?: boolean }) => void;
-  onOpenNijigazo: (item: MangaCardItem) => void;
   // hken
   hkenMode: string;
   hkenQuery: string;
@@ -566,12 +558,6 @@ export function SiteBrowserView({
   xszavPagination,
   loadingXszav,
   onLoadXszav,
-  nijigazoQuery,
-  nijigazoItems,
-  nijigazoPagination,
-  loadingNijigazo,
-  onLoadNijigazo,
-  onOpenNijigazo,
   hkenMode,
   hkenQuery,
   hkenItems,
@@ -612,7 +598,6 @@ export function SiteBrowserView({
       !loadingEropuru &&
       eropuruCollections.length === 0 &&
       eropuruItems.length === 0) ||
-    (activeSite === 'nijigazo' && !loadingNijigazo && nijigazoItems.length === 0) ||
     (activeSite === 'hken' && !loadingHken && hkenItems.length === 0) ||
     (activeSite === 'minh' && !loadingMinh && minhItems.length === 0) ||
     (activeSite === 'njavtv' &&
@@ -659,7 +644,6 @@ export function SiteBrowserView({
     else if (activeSite === 'nukibooks') setSearchDraft(nukibooksQuery);
     else if (activeSite === 'mangaraw') setSearchDraft(mangarawQuery);
     else if (activeSite === 'pashalism') setSearchDraft(pashalismQuery);
-    else if (activeSite === 'nijigazo') setSearchDraft(nijigazoQuery);
     else if (activeSite === 'hken') setSearchDraft(hkenQuery);
     else if (activeSite === 'minh') setSearchDraft(minhQuery);
     else setSearchDraft('');
@@ -676,7 +660,6 @@ export function SiteBrowserView({
     nukibooksQuery,
     mangarawQuery,
     pashalismQuery,
-    nijigazoQuery,
     hkenQuery,
     minhQuery,
   ]);
@@ -707,8 +690,6 @@ export function SiteBrowserView({
       onLoadMangaraw({ sort: mangarawSort, genre: mangarawGenre, q, page: 1 });
     } else if (activeSite === 'pashalism') {
       onLoadPashalism({ category: pashalismCategory, q, page: 1 });
-    } else if (activeSite === 'nijigazo') {
-      onLoadNijigazo({ q, page: 1 });
     } else if (activeSite === 'hken') {
       onLoadHken({ mode: hkenMode, q, page: 1 });
     } else if (activeSite === 'minh') {
@@ -973,11 +954,9 @@ export function SiteBrowserView({
                           ? 'MangaRaw を検索 (2文字以上)...'
                           : activeSite === 'pashalism'
                             ? 'ぱしゃりずむを検索...'
-                            : activeSite === 'nijigazo'
-                              ? '虹画像を検索...'
-                              : activeSite === 'hken' || activeSite === 'minh'
-                                ? '小説・体験談を検索...'
-                                : '動画を検索（キーワード・品番）...'
+                            : activeSite === 'hken' || activeSite === 'minh'
+                              ? '小説・体験談を検索...'
+                              : '動画を検索（キーワード・品番）...'
                 }
                 className="w-56 sm:w-64 rounded-lg border border-zinc-800 bg-[#111520] pl-9 pr-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
               />
@@ -2371,106 +2350,6 @@ export function SiteBrowserView({
                     }),
                   )}
                 </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* NIJIGAZO HYBRID VIEW */}
-      {activeSite === 'nijigazo' && (
-        <div className="space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2.5">
-                {nijigazoQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchDraft('');
-                      onLoadNijigazo({ q: '', page: 1 });
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-[#111520] px-2.5 py-1 text-xs text-zinc-300 hover:text-white hover:bg-zinc-800 transition-colors whitespace-nowrap"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    トップへ戻る
-                  </button>
-                )}
-                <h1 className="text-xl font-bold text-white">
-                  虹画像 (niji-gazo.com) · 動画・画像Base64
-                  {nijigazoQuery ? ` · 検索: ${nijigazoQuery}` : ''}
-                </h1>
-              </div>
-              <p className="text-xs text-zinc-400">
-                記事内に動画があればストリーム再生・MP4保存を、画像があれば Base64 ギャラリーを自動で開きます。
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                onLoadNijigazo({
-                  q: nijigazoQuery,
-                  page: nijigazoPagination.currentPage,
-                  refresh: true,
-                })
-              }
-              disabled={loadingNijigazo}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#111520] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingNijigazo ? 'animate-spin' : ''}`} />
-              再取得
-            </button>
-          </div>
-
-          {loadingNijigazo ? (
-            <div className="py-16 flex flex-col items-center justify-center gap-3 text-zinc-400">
-              <Loader2 className="w-6 h-6 animate-spin text-rose-500" />
-              <span className="text-sm">虹画像の一覧を取得しサムネイルを Base64 変換中...</span>
-            </div>
-          ) : nijigazoItems.length === 0 ? (
-            hasInlineNotice ? (
-              renderInlineNotice()
-            ) : (
-              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-                <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
-                <p className="text-sm text-zinc-300">記事が見つかりませんでした。</p>
-              </div>
-            )
-          ) : (
-            <div className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                {nijigazoItems.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onOpenNijigazo(item)}
-                    className="group text-left space-y-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded-lg"
-                  >
-                    <MediaThumbnail
-                      src={item.thumbnail}
-                      alt={item.title}
-                      code={item.id}
-                      apiBaseUrl={apiBaseUrl}
-                    cdnBaseUrl={cdnBaseUrl}
-                    />
-                    <div className="space-y-1 px-0.5">
-                      <h3 className="text-sm font-medium text-zinc-200 group-hover:text-white line-clamp-2 leading-snug">
-                        {item.title}
-                      </h3>
-                      {(item.label || item.date) && (
-                        <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-zinc-500">
-                          {item.label && <span className="text-rose-400">{item.label}</span>}
-                          {item.label && item.date && <span aria-hidden="true">·</span>}
-                          {item.date && <span>{item.date}</span>}
-                        </div>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
-
-              {renderPagination(nijigazoPagination, (nextPage) =>
-                onLoadNijigazo({ q: nijigazoQuery, page: nextPage }),
               )}
             </div>
           )}

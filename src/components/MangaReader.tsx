@@ -15,10 +15,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MangaDetail, MangarawChapter } from '../types';
 import {
   buildCdnImageUrl,
-  buildCdnNijigazoUrl,
   buildCdnNukibooksUrl,
   DEFAULT_CDN_BASE,
-  DEFAULT_NIJIGAZO_WORKER_BASE,
   DEFAULT_NUKIBOOKS_WORKER_BASE,
   normalizeApiBase,
 } from '../utils/apiBase';
@@ -45,7 +43,6 @@ interface MangaReaderProps {
   apiBaseUrl: string;
   cdnBaseUrl?: string;
   nukibooksWorkerUrl?: string;
-  nijigazoWorkerUrl?: string;
   chapterNav?: MangaChapterNav | null;
 }
 
@@ -93,20 +90,15 @@ export function MangaReader({
   apiBaseUrl,
   cdnBaseUrl = DEFAULT_CDN_BASE,
   nukibooksWorkerUrl = DEFAULT_NUKIBOOKS_WORKER_BASE,
-  nijigazoWorkerUrl = DEFAULT_NIJIGAZO_WORKER_BASE,
   chapterNav,
 }: MangaReaderProps) {
   const isCdnMode = !isGasRuntime(apiBaseUrl);
   const normalizedNukibooksWorker =
     normalizeApiBase(nukibooksWorkerUrl) || normalizeApiBase(cdnBaseUrl);
-  const normalizedNijigazoWorker = normalizeApiBase(nijigazoWorkerUrl);
   const isNukibooksCfBase64 =
     Boolean(normalizedNukibooksWorker) &&
     (manga?.referer || '').includes('nukibooks.com');
-  const isNijigazoCfBase64 =
-    Boolean(normalizedNijigazoWorker) &&
-    (manga?.referer || '').includes('niji-gazo.com');
-  const useCfEdgeMangaBase64 = isNukibooksCfBase64 || isNijigazoCfBase64;
+  const useCfEdgeMangaBase64 = isNukibooksCfBase64;
   const useDirectCdnImages = isCdnMode && !useCfEdgeMangaBase64;
   const useLazyGasPaging = !isCdnMode && !useCfEdgeMangaBase64;
 
@@ -180,9 +172,7 @@ export function MangaReader({
   const fetchPagesBatch = useCallback(
     async (urls: string[], referer: string, signal?: AbortSignal) => {
       if (useCfEdgeMangaBase64) {
-        const cfPagesUrl = isNijigazoCfBase64
-          ? buildCdnNijigazoUrl('/pages', normalizedNijigazoWorker)
-          : buildCdnNukibooksUrl('/pages', normalizedNukibooksWorker);
+        const cfPagesUrl = buildCdnNukibooksUrl('/pages', normalizedNukibooksWorker);
         if (cfPagesUrl) {
           try {
             const rawHeaders = buildHeaders();
@@ -246,8 +236,6 @@ export function MangaReader({
       apiBaseUrl,
       buildHeaders,
       isCdnMode,
-      isNijigazoCfBase64,
-      normalizedNijigazoWorker,
       normalizedNukibooksWorker,
       useCfEdgeMangaBase64,
     ],
@@ -646,8 +634,7 @@ export function MangaReader({
       try {
         const imgs = await fetchPagesBatch(
           [url],
-          manga.referer ||
-            (isNijigazoCfBase64 ? 'https://niji-gazo.com/' : 'https://nukibooks.com/'),
+          manga.referer || 'https://nukibooks.com/',
         );
         b64 = imgs[0]?.base64 || '';
         if (b64) {

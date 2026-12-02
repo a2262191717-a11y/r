@@ -767,37 +767,6 @@ function createComprehensiveMockUpstream(state: {
       };
     }
 
-    // 17. Nijigazo
-    if (host.includes('niji-gazo.com')) {
-      if (u.pathname.includes('/archives/303')) {
-        return {
-          status: 200,
-          headers: { 'content-type': 'text/html' },
-          body: `
-            <html><body>
-              <h1 class="entry-title">虹画像記事303</h1>
-              <div class="entry-content">
-                <video src="https://cdn-img.niji-gazo.com/v303.mp4" poster="https://cdn-img.niji-gazo.com/p303.png"></video>
-                <img src="https://cdn-img.niji-gazo.com/img303.png" />
-              </div>
-            </body></html>
-          `,
-        };
-      }
-      return {
-        status: 200,
-        headers: { 'content-type': 'text/html' },
-        body: `
-          <html><body>
-            <article>
-              <img src="https://cdn-img.niji-gazo.com/cov303.png" />
-              <h2><a href="https://niji-gazo.com/archives/303">虹画像記事303</a></h2>
-            </article>
-          </body></html>
-        `,
-      };
-    }
-
     // 18. h-ken
     if (host.includes('h-ken.net')) {
       if (u.pathname.includes('/txt/contents/88')) {
@@ -891,7 +860,7 @@ test('1. Build artifacts integrity & exact UI/copy preservation', () => {
   assert.ok(!/href=["']\/?assets\//i.test(html), 'Found uninlined /assets/ link in Index.html');
   assert.ok(html.includes('<title>中学・学習サイト — 5教科 要点まとめ・一問一答・確認テスト</title>'));
 
-  // Ensure all 16 site names and exact UI labels survived untouched
+  // Ensure all 15 site names and exact UI labels survived untouched
   for (const label of [
     '中学・学習サイト',
     'MissAV',
@@ -907,9 +876,9 @@ test('1. Build artifacts integrity & exact UI/copy preservation', () => {
     'MangaRaw',
     'ぱしゃりずむ',
     'エロプル',
-    '虹画像',
     'エチケン',
     'min-h',
+    'おかず共有',
   ]) {
     assert.ok(html.includes(label), `Missing exact UI label "${label}" in gas/Index.html`);
   }
@@ -1264,25 +1233,7 @@ test('5. All 16 sites, details, fallbacks, Base64 thumbnails, and forbidden head
   assert.equal(eropuru.json.ok, true);
   assert.equal(eropuru.json.items.length, 1);
 
-  // 13. Nijigazo list + detail (video + images)
-  const niji = sim.invokeRpc<ApiResult>('gasApiDispatch', {
-    method: 'GET',
-    path: '/api/sites/nijigazo/list?page=1',
-    headers: hdrs,
-  });
-  assert.equal(niji.json.ok, true);
-  assert.equal(niji.json.items.length, 1);
-
-  const nijiDetail = sim.invokeRpc<ApiResult>('gasApiDispatch', {
-    method: 'GET',
-    path: '/api/sites/nijigazo/detail?url=https://niji-gazo.com/archives/303',
-    headers: hdrs,
-  });
-  assert.equal(nijiDetail.json.ok, true);
-  assert.equal(nijiDetail.json.video.streams.length, 1);
-  assert.equal(nijiDetail.json.manga.pageUrls.length, 1);
-
-  // 14. h-ken
+  // 13. h-ken
   const hken = sim.invokeRpc<ApiResult>('gasApiDispatch', {
     method: 'GET',
     path: '/api/sites/hken/list?page=1',
@@ -2337,308 +2288,256 @@ test('14. Cloudflare Worker standalone NukiBooks Base64-only edge endpoints, cac
   }
 });
 
-test('15. Dedicated Nijigazo Cloudflare Worker Base64-only edge endpoints (isolated from NukiBooks)', async () => {
-  const workerPath = path.join(ROOT_DIR, 'cloudflare', 'nijigazo-worker.js');
-  const nijiWorkerMod = (await import(workerPath)) as {
-    default: {
-      fetch: (req: Request, env?: Record<string, unknown>, ctx?: { waitUntil: (p: Promise<unknown>) => void }) => Promise<Response>;
-    };
-  };
-
-  const edgeStore = new Map<string, Response>();
-  const pendingWaits: Promise<unknown>[] = [];
-  const ctx = {
-    waitUntil(p: Promise<unknown>) {
-      pendingWaits.push(p);
+test('15. おかず共有 (Okazu Share): chunked upload, 50-char title, 100-char MIST愛用者 comments, 1-year retention & dedicated search', async () => {
+  const pw = 'okazu-share-pw';
+  const sim = new GasSimulatorEnvironment({
+    initialScriptProperties: {
+      APP_PASSWORD_HASH: makeTestPasswordHash(pw),
     },
-  };
+  });
 
-  (globalThis as unknown as Record<string, unknown>).caches = {
-    default: {
-      async match(key: Request | string) {
-        const url = typeof key === 'string' ? key : key.url;
-        const hit = edgeStore.get(url);
-        return hit ? hit.clone() : undefined;
-      },
-      async put(key: Request | string, response: Response) {
-        const url = typeof key === 'string' ? key : key.url;
-        edgeStore.set(url, response.clone());
-      },
-    },
-  };
+  // Unauthenticated access rejected
+  const unauthPosts = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'GET',
+    path: '/api/okazu/posts',
+  });
+  assert.equal(unauthPosts.status, 401);
 
-  let imgFetchCount = 0;
-  let lastImgReferer = '';
-  const originalFetch = globalThis.fetch;
+  const token = loginInSim(sim, pw);
+  const hdrs = { 'Content-Type': 'application/json', ...authHeader(token) };
 
+  // 1. Chunked upload (begin -> chunk -> complete)
+  const beginRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: '/api/okazu/upload/begin',
+    headers: hdrs,
+    body: JSON.stringify({
+      fileName: 'sample_okazu.png',
+      mimeType: 'image/png',
+      fileSize: TINY_PNG.length,
+    }),
+  });
+  assert.equal(beginRes.status, 200);
+  assert.equal(beginRes.json.ok, true);
+  assert.ok(beginRes.json.uploadId);
+  assert.equal(beginRes.json.chunkCount, 1);
+
+  const chunkRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: '/api/okazu/upload/chunk',
+    headers: hdrs,
+    body: JSON.stringify({
+      uploadId: beginRes.json.uploadId,
+      index: 0,
+      dataBase64: TINY_PNG.toString('base64'),
+    }),
+  });
+  assert.equal(chunkRes.status, 200);
+  assert.equal(chunkRes.json.received, 1);
+
+  const completeRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: '/api/okazu/upload/complete',
+    headers: hdrs,
+    body: JSON.stringify({ uploadId: beginRes.json.uploadId }),
+  });
+  assert.equal(completeRes.status, 200);
+  assert.equal(completeRes.json.ok, true);
+  const fileId = completeRes.json.file.id as string;
+  assert.ok(fileId.startsWith('f_'));
+
+  // 2. Enforce 50-char title limit
+  const overTitleRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: '/api/okazu/posts',
+    headers: hdrs,
+    body: JSON.stringify({
+      category: 'image',
+      title: 'あ'.repeat(51),
+      body: 'キャプション',
+      fileIds: [fileId],
+    }),
+  });
+  assert.equal(overTitleRes.status, 400);
+  assert.equal(overTitleRes.json.ok, false);
+
+  // Valid 50-char image post
+  const exactTitle = 'あ'.repeat(50);
+  const imgPostRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: '/api/okazu/posts',
+    headers: hdrs,
+    body: JSON.stringify({
+      category: 'image',
+      title: exactTitle,
+      body: 'テスト画像の説明文',
+      fileIds: [fileId],
+    }),
+  });
+  assert.equal(imgPostRes.status, 201);
+  const imgPost = imgPostRes.json.post;
+  assert.equal(imgPost.title, exactTitle);
+  const yearDiffMs = imgPost.expiresAt - imgPost.createdAt;
+  assert.equal(yearDiffMs, 365 * 24 * 60 * 60 * 1000);
+
+  // Text post
+  const textPostRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: '/api/okazu/posts',
+    headers: hdrs,
+    body: JSON.stringify({
+      category: 'text',
+      title: 'テキスト投稿テスト',
+      body: 'これは専用検索でヒットする本文キーワードXYZ987です。',
+      fileIds: [],
+    }),
+  });
+  assert.equal(textPostRes.status, 201);
+
+  // 3. Comments: default author MIST愛用者 + editable author + 100-char limit
+  const overCommentRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: `/api/okazu/posts/${imgPost.id}/comments`,
+    headers: hdrs,
+    body: JSON.stringify({
+      author: '',
+      body: 'い'.repeat(101),
+    }),
+  });
+  assert.equal(overCommentRes.status, 400);
+
+  const defaultAuthorCmt = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: `/api/okazu/posts/${imgPost.id}/comments`,
+    headers: hdrs,
+    body: JSON.stringify({
+      author: '',
+      body: 'デフォルト名コメント100文字OK',
+    }),
+  });
+  assert.equal(defaultAuthorCmt.status, 201);
+  assert.equal(defaultAuthorCmt.json.comment.author, 'MIST愛用者');
+  assert.equal(
+    defaultAuthorCmt.json.comment.expiresAt - defaultAuthorCmt.json.comment.createdAt,
+    365 * 24 * 60 * 60 * 1000,
+  );
+
+  const customAuthorCmt = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'POST',
+    path: `/api/okazu/posts/${imgPost.id}/comments`,
+    headers: hdrs,
+    body: JSON.stringify({
+      author: 'カスタム投稿主',
+      body: '特定コメントキーワードCMT456',
+    }),
+  });
+  assert.equal(customAuthorCmt.status, 201);
+  assert.equal(customAuthorCmt.json.comment.author, 'カスタム投稿主');
+
+  // 4. Dedicated search (across title, body, filenames, comments, comment authors)
+  const searchBodyRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'GET',
+    path: `/api/okazu/posts?q=${encodeURIComponent('XYZ987')}`,
+    headers: authHeader(token),
+  });
+  assert.equal(searchBodyRes.status, 200);
+  assert.equal(searchBodyRes.json.total, 1);
+  assert.equal(searchBodyRes.json.posts[0].category, 'text');
+
+  const searchCommentRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'GET',
+    path: `/api/okazu/posts?q=${encodeURIComponent('CMT456')}&category=image`,
+    headers: authHeader(token),
+  });
+  assert.equal(searchCommentRes.status, 200);
+  assert.equal(searchCommentRes.json.total, 1);
+  assert.equal(searchCommentRes.json.posts[0].id, imgPost.id);
+
+  // 5. Retrieve uploaded image via GAS base64 file route
+  const fileGetRes = sim.invokeRpc<ApiResult>('gasApiDispatch', {
+    method: 'GET',
+    path: `/api/okazu/files/${fileId}?format=base64`,
+    headers: authHeader(token),
+  });
+  assert.equal(fileGetRes.status, 200);
+  assert.ok(String(fileGetRes.json.dataUrl).startsWith('data:image/png;base64,'));
+
+  // 6. Node Express server route & HTTP Range 206 smoke test in isolated temp dir
+  const osMod = await import('node:os');
+  const httpMod = await import('node:http');
+  const tmpDataDir = fs.mkdtempSync(path.join(osMod.default.tmpdir(), 'okazu-test-'));
+  const prevAppHash = process.env.APP_PASSWORD_HASH;
+  const nodePw = 'okazu-node-pw';
+  process.env.OKAZU_DATA_DIR = tmpDataDir;
+  process.env.APP_PASSWORD_HASH = makeTestPasswordHash(nodePw);
   try {
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const hdrs = new Headers(
-        input instanceof Request ? input.headers : (init?.headers as HeadersInit | undefined),
-      );
+    const { createApiApp } = await import('../src/server/app.ts');
+    const app = createApiApp();
+    const server = httpMod.default.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      // Unauthenticated request denied
+      const noAuth = await fetch(`${base}/api/okazu/posts`);
+      assert.equal(noAuth.status, 401);
 
-      if (targetUrl === 'https://niji-gazo.com/') {
-        return new Response(
-          `<html><body>
-            <article>
-              <img data-src="https://198.51.100.20/cov505.png" alt="thumb" />
-              <h2><a href="https://niji-gazo.com/archives/505">虹画像 Edge テスト</a></h2>
-              <time>2026-12-01</time>
-            </article>
-            <a class="next" href="https://niji-gazo.com/page/2/">次へ</a>
-          </body></html>`,
-          { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
-        );
-      }
-
-      if (targetUrl === 'https://niji-gazo.com/archives/505') {
-        return new Response(
-          `<html><body>
-            <h1 class="entry-title">虹画像 Edge テスト - 虹画像</h1>
-            <a href="https://niji-gazo.com/tag/sample">サンプルタグ</a>
-            <div class="entry-content">
-              <img data-src="https://198.51.100.20/p1.png" />
-              <img src="https://niji-gazo.com/wp-content/themes/site/logo.png" />
-              <img data-original="https://198.51.100.20/p2.png" />
-            </div>
-          </body></html>`,
-          { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
-        );
-      }
-
-      if (
-        targetUrl === 'https://198.51.100.20/cov505.png' ||
-        targetUrl === 'https://198.51.100.20/p1.png' ||
-        targetUrl === 'https://198.51.100.20/p2.png'
-      ) {
-        imgFetchCount++;
-        lastImgReferer = hdrs.get('referer') || '';
-        return new Response(TINY_PNG, {
-          status: 200,
-          headers: { 'content-type': 'application/octet-stream' },
-        });
-      }
-
-      return new Response('not found', { status: 404 });
-    }) as typeof fetch;
-
-    const workerEnv = {};
-
-    // 1. Health & isolation check (NukiBooks route must NOT exist on Nijigazo worker)
-    const healthRes = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/health'),
-      workerEnv,
-      ctx,
-    );
-    assert.equal(healthRes.status, 200);
-    const healthJson = (await healthRes.json()) as {
-      ok?: boolean;
-      worker?: string;
-      nijigazoBase64Edge?: boolean;
-    };
-    assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.worker, 'streamlens-nijigazo');
-    assert.equal(healthJson.nijigazoBase64Edge, true);
-
-    const nukiBlockedRes = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nukibooks/list'),
-      workerEnv,
-      ctx,
-    );
-    assert.equal(nukiBlockedRes.status, 404);
-
-    // 2. List returns parsed cards with Base64 thumbnails only
-    const listRes = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/list?page=1'),
-      workerEnv,
-      ctx,
-    );
-    await Promise.all(pendingWaits.splice(0));
-    assert.equal(listRes.status, 200);
-    const listJson = (await listRes.json()) as {
-      ok?: boolean;
-      source?: string;
-      items: Array<{ id: string; title: string; thumbnail: string; url: string }>;
-      pagination: { hasNext: boolean };
-    };
-    assert.equal(listJson.ok, true);
-    assert.equal(listJson.source, 'cloudflare-worker');
-    assert.equal(listJson.items.length, 1);
-    assert.equal(listJson.items[0].id, '505');
-    assert.equal(listJson.items[0].title, '虹画像 Edge テスト');
-    assert.ok(listJson.items[0].thumbnail.startsWith('data:image/png;base64,'));
-    assert.equal(listJson.pagination.hasNext, true);
-    assert.equal(lastImgReferer, 'https://niji-gazo.com/');
-
-    // 3. Detail parses images (filtering logo.png) and returns Base64 initialImages + poster
-    const detailRes = await nijiWorkerMod.default.fetch(
-      new Request(
-        `https://niji-cf.example.workers.dev/api/cf/nijigazo/detail?url=${encodeURIComponent('https://niji-gazo.com/archives/505')}&limit=1`,
-      ),
-      workerEnv,
-      ctx,
-    );
-    await Promise.all(pendingWaits.splice(0));
-    assert.equal(detailRes.status, 200);
-    const detailJson = (await detailRes.json()) as {
-      ok?: boolean;
-      mode?: string;
-      video: { poster: string };
-      manga: {
-        title: string;
-        tags: string[];
-        pageUrls: string[];
-        initialImages: Array<{ url: string; base64: string }>;
-      };
-    };
-    assert.equal(detailJson.ok, true);
-    assert.equal(detailJson.mode, 'gallery');
-    assert.equal(detailJson.manga.title, '虹画像 Edge テスト');
-    assert.deepEqual(detailJson.manga.tags, ['サンプルタグ']);
-    assert.deepEqual(detailJson.manga.pageUrls, [
-      'https://198.51.100.20/p1.png',
-      'https://198.51.100.20/p2.png',
-    ]);
-    assert.equal(detailJson.manga.initialImages.length, 1);
-    assert.ok(detailJson.manga.initialImages[0].base64.startsWith('data:image/png;base64,'));
-    assert.ok(detailJson.video.poster.startsWith('data:image/png;base64,'));
-
-    // 4. POST /api/cf/nijigazo/pages fetches remaining pages and caches Base64 on edge
-    const beforeP2 = imgFetchCount;
-    const pagesRes1 = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/pages', {
+      // Login using test password
+      const loginRes = await fetch(`${base}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          urls: ['https://198.51.100.20/p1.png', 'https://198.51.100.20/p2.png'],
-          referer: 'https://niji-gazo.com/',
-        }),
-      }),
-      workerEnv,
-      ctx,
-    );
-    await Promise.all(pendingWaits.splice(0));
-    assert.equal(pagesRes1.status, 200);
-    const pagesJson1 = (await pagesRes1.json()) as {
-      ok?: boolean;
-      images: Array<{ url: string; base64: string }>;
-    };
-    assert.equal(pagesJson1.ok, true);
-    assert.equal(pagesJson1.images.length, 2);
-    assert.equal(imgFetchCount, beforeP2 + 1);
+        body: JSON.stringify({ password: nodePw }),
+      });
+      const loginJson = (await loginRes.json()) as { token?: string };
+      const nodeToken = loginJson.token || '';
+      assert.ok(nodeToken, `Expected nodeToken, got ${JSON.stringify(loginJson)}`);
 
-    const pagesRes2 = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/pages', {
+      // Chunked video upload + 206 Partial Content stream check
+      const fakeMp4 = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+      const bRes = await fetch(`${base}/api/okazu/upload/begin`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nodeToken}` },
         body: JSON.stringify({
-          urls: ['https://198.51.100.20/p1.png', 'https://198.51.100.20/p2.png'],
-          referer: 'https://niji-gazo.com/',
+          fileName: 'clip.mp4',
+          mimeType: 'video/mp4',
+          fileSize: fakeMp4.length,
         }),
-      }),
-      workerEnv,
-      ctx,
-    );
-    assert.equal(pagesRes2.status, 200);
-    assert.equal(pagesRes2.headers.get('x-streamlens-edge'), 'HIT');
-    assert.equal(imgFetchCount, beforeP2 + 1);
+      });
+      const bJson = (await bRes.json()) as { uploadId: string };
+      await fetch(`${base}/api/okazu/upload/chunk`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nodeToken}` },
+        body: JSON.stringify({
+          uploadId: bJson.uploadId,
+          index: 0,
+          dataBase64: fakeMp4.toString('base64'),
+        }),
+      });
+      const cRes = await fetch(`${base}/api/okazu/upload/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nodeToken}` },
+        body: JSON.stringify({ uploadId: bJson.uploadId }),
+      });
+      const cJson = (await cRes.json()) as { file: { id: string } };
+      const nodeFileId = cJson.file.id;
 
-    // 5. GET /api/cf/nijigazo/image & SSRF guard
-    const singleRes = await nijiWorkerMod.default.fetch(
-      new Request(
-        `https://niji-cf.example.workers.dev/api/cf/nijigazo/image?url=${encodeURIComponent('https://198.51.100.20/p2.png')}`,
-      ),
-      workerEnv,
-      ctx,
-    );
-    assert.equal(singleRes.status, 200);
-    const singleJson = (await singleRes.json()) as { ok?: boolean; dataUrl?: string };
-    assert.equal(singleJson.ok, true);
-    assert.ok(singleJson.dataUrl?.startsWith('data:image/png;base64,'));
-
-    const ssrfRes = await nijiWorkerMod.default.fetch(
-      new Request(
-        `https://niji-cf.example.workers.dev/api/cf/nijigazo/image?url=${encodeURIComponent('http://127.0.0.1/secret.png')}`,
-      ),
-      workerEnv,
-      ctx,
-    );
-    assert.equal(ssrfRes.status, 400);
-
-    // 6. Cloudflare challenge detection + FlareSolverr cookie/UA passthrough to Base64 images
-    let lastProtectedImgCookie = '';
-    let lastProtectedImgUa = '';
-    const savedFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const hdrs = new Headers(
-        input instanceof Request ? input.headers : (init?.headers as HeadersInit | undefined),
+      // Range 206 streaming via query token (as used by <video src>)
+      const rangeRes = await fetch(
+        `${base}/api/okazu/files/${nodeFileId}?token=${encodeURIComponent(nodeToken)}`,
+        { headers: { Range: 'bytes=0-9' } },
       );
-      if (targetUrl === 'https://niji-gazo.com/page/2/') {
-        return new Response('<html><title>Just a moment...</title></html>', {
-          status: 403,
-          headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' },
-        });
-      }
-      if (targetUrl === 'https://solver.example.test/v1') {
-        return new Response(
-          JSON.stringify({
-            status: 'ok',
-            solution: {
-              url: 'https://niji-gazo.com/page/2/',
-              status: 200,
-              userAgent: 'SolvedNijiUA/1.0',
-              cookies: [{ name: 'cf_clearance', value: 'niji-cf-ok' }],
-              response: `<html><body><article><img src="https://niji-gazo.com/wp-content/uploads/cf-cov.png" /><h2><a href="https://niji-gazo.com/archives/606">CF Solved Post</a></h2></article></body></html>`,
-            },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (targetUrl === 'https://niji-gazo.com/wp-content/uploads/cf-cov.png') {
-        lastProtectedImgCookie = hdrs.get('cookie') || '';
-        lastProtectedImgUa = hdrs.get('user-agent') || '';
-        return new Response(TINY_PNG, {
-          status: 200,
-          headers: { 'content-type': 'image/png' },
-        });
-      }
-      return savedFetch(input, init);
-    }) as typeof fetch;
-
-    const blockedRes = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/list?page=2'),
-      workerEnv,
-      ctx,
-    );
-    assert.equal(blockedRes.status, 200);
-    const blockedJson = (await blockedRes.json()) as { ok?: boolean; cloudflareBlocked?: boolean };
-    assert.equal(blockedJson.ok, false);
-    assert.equal(blockedJson.cloudflareBlocked, true);
-
-    const solvedRes = await nijiWorkerMod.default.fetch(
-      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/list?page=2', {
-        headers: { 'X-FlareSolverr-Url': 'https://solver.example.test/v1' },
-      }),
-      workerEnv,
-      ctx,
-    );
-    await Promise.all(pendingWaits.splice(0));
-    assert.equal(solvedRes.status, 200);
-    const solvedJson = (await solvedRes.json()) as {
-      ok?: boolean;
-      items: Array<{ id: string; title: string; thumbnail: string }>;
-    };
-    assert.equal(solvedJson.ok, true);
-    assert.equal(solvedJson.items.length, 1);
-    assert.equal(solvedJson.items[0].title, 'CF Solved Post');
-    assert.ok(solvedJson.items[0].thumbnail.startsWith('data:image/png;base64,'));
-    assert.ok(lastProtectedImgCookie.includes('cf_clearance=niji-cf-ok'));
-    assert.equal(lastProtectedImgUa, 'SolvedNijiUA/1.0');
+      assert.equal(rangeRes.status, 206);
+      assert.equal(rangeRes.headers.get('content-range'), `bytes 0-9/${fakeMp4.length}`);
+      assert.equal(await rangeRes.text(), '0123456789');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   } finally {
-    delete (globalThis as unknown as Record<string, unknown>).caches;
-    globalThis.fetch = originalFetch;
+    delete process.env.OKAZU_DATA_DIR;
+    if (prevAppHash === undefined) delete process.env.APP_PASSWORD_HASH;
+    else process.env.APP_PASSWORD_HASH = prevAppHash;
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
 });
 

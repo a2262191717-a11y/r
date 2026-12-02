@@ -29,7 +29,6 @@ import {
 import { sanitizeSlug, validateExternalUrl } from './security.ts';
 import {
   parseJableDetailFromHtml,
-  parseNijigazoDetailFromHtml,
   parsePornhubDetailFromHtml,
   parseTwrankDetailFromHtml,
   parseXszavDetailFromHtml,
@@ -220,9 +219,6 @@ function buildHeadersForUrl(u: string, ua: string): Record<string, string> {
     } else if (host.includes('xsz-av.com')) {
       h.Referer = 'https://jp.xsz-av.com/';
       h.Origin = 'https://jp.xsz-av.com';
-    } else if (host.includes('niji-gazo.com')) {
-      h.Referer = 'https://niji-gazo.com/';
-      h.Origin = 'https://niji-gazo.com';
     } else if (host.includes('phncdn') || host.includes('pornhub')) {
       h.Referer = 'https://jp.pornhub.com/';
       h.Origin = 'https://jp.pornhub.com';
@@ -382,8 +378,6 @@ async function runJob(job: InternalDownloadJob): Promise<void> {
           detail = parseJableDetailFromHtml(pageRes.html, pageRes.finalUrl);
         } else if (finalHost.includes('xsz-av.com')) {
           detail = parseXszavDetailFromHtml(pageRes.html, pageRes.finalUrl);
-        } else if (finalHost.includes('niji-gazo.com')) {
-          detail = parseNijigazoDetailFromHtml(pageRes.html, pageRes.finalUrl).video;
         } else {
           detail = extractStreamsFromHtml(pageRes.html, pageRes.finalUrl);
         }

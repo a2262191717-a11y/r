@@ -139,7 +139,6 @@ export interface ConnectionConfig {
   apiBaseUrl: string;
   cdnBaseUrl: string;
   nukibooksWorkerUrl: string;
-  nijigazoWorkerUrl: string;
   flareSolverrUrl: string;
   userAgent: string;
   cookie: string;
@@ -157,7 +156,6 @@ export type SiteId =
   | 'mangaraw'
   | 'pashalism'
   | 'eropuru'
-  | 'nijigazo'
   | 'hken'
   | 'minh'
   | 'pornhub'
@@ -166,11 +164,63 @@ export type SiteId =
 export type ActiveTab =
   | 'portal'
   | 'browse'
+  | 'okazu'
   | 'manga'
   | 'novel'
   | 'player'
   | 'downloads'
   | 'settings';
+
+export type OkazuCategory = 'image' | 'manga' | 'text' | 'video';
+
+export type OkazuSort = 'newest' | 'oldest' | 'most_commented';
+
+export interface OkazuFileRef {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface OkazuComment {
+  id: string;
+  postId: string;
+  author: string;
+  body: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface OkazuPost {
+  id: string;
+  category: OkazuCategory;
+  title: string;
+  body: string;
+  files: OkazuFileRef[];
+  comments: OkazuComment[];
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface OkazuCategoryCounts {
+  all: number;
+  image: number;
+  manga: number;
+  text: number;
+  video: number;
+}
+
+export interface OkazuListResponse {
+  ok: boolean;
+  posts: OkazuPost[];
+  total: number;
+  page: number;
+  hasNext: boolean;
+  counts: OkazuCategoryCounts;
+  error?: string;
+}
 
 export type DownloadStatus =
   | 'queued'
