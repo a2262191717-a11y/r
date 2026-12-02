@@ -1,0 +1,9 @@
+name = "streamlens-cdn"
+main = "cdn-worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Replace with your Render Web Service origin URL before deploying with `npx wrangler deploy`
+# (Optional for /api/cf/nukibooks/* standalone Base64 edge endpoints)
+RENDER_ORIGIN = "https://your-app.onrender.com"
+# FLARESOLVERR_URL = "https://your-flaresolverr.example.com/v1"
