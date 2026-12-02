@@ -40,6 +40,7 @@ import type {
 import {
   buildCdnNukibooksUrl,
   DEFAULT_CDN_BASE,
+  DEFAULT_NUKIBOOKS_WORKER_BASE,
   DEFAULT_WORKER_API_BASE,
   normalizeApiBase,
 } from './utils/apiBase';
@@ -83,6 +84,7 @@ export default function App() {
   const [config, setConfig] = useState<ConnectionConfig>({
     apiBaseUrl: DEFAULT_WORKER_API_BASE,
     cdnBaseUrl: DEFAULT_CDN_BASE,
+    nukibooksWorkerUrl: DEFAULT_NUKIBOOKS_WORKER_BASE,
     flareSolverrUrl: '',
     userAgent: '',
     cookie: '',
@@ -290,6 +292,7 @@ export default function App() {
   }, [
     config.apiBaseUrl,
     config.cdnBaseUrl,
+    config.nukibooksWorkerUrl,
     config.cookie,
     config.flareSolverrUrl,
     config.userAgent,
@@ -312,14 +315,28 @@ export default function App() {
     if (!authToken) return;
     apiFetch('/api/health', undefined, config.apiBaseUrl)
       .then((r) => r.json())
-      .then((data: { hasServerFlareSolverr?: boolean; cdnBaseUrl?: string }) => {
-        setServerHasSolver(Boolean(data.hasServerFlareSolverr));
-        const serverCdn =
-          typeof data.cdnBaseUrl === 'string' ? data.cdnBaseUrl.trim() : '';
-        if (serverCdn) {
-          setConfig((prev) => (prev.cdnBaseUrl ? prev : { ...prev, cdnBaseUrl: serverCdn }));
-        }
-      })
+      .then(
+        (data: {
+          hasServerFlareSolverr?: boolean;
+          cdnBaseUrl?: string;
+          nukibooksWorkerUrl?: string;
+        }) => {
+          setServerHasSolver(Boolean(data.hasServerFlareSolverr));
+          const serverCdn =
+            typeof data.cdnBaseUrl === 'string' ? data.cdnBaseUrl.trim() : '';
+          const serverNukiWorker =
+            typeof data.nukibooksWorkerUrl === 'string'
+              ? data.nukibooksWorkerUrl.trim()
+              : '';
+          if (serverCdn || serverNukiWorker) {
+            setConfig((prev) => ({
+              ...prev,
+              cdnBaseUrl: prev.cdnBaseUrl || serverCdn,
+              nukibooksWorkerUrl: serverNukiWorker || prev.nukibooksWorkerUrl,
+            }));
+          }
+        },
+      )
       .catch(() => {
         // Ignore initial health check failure
       });
@@ -385,7 +402,9 @@ export default function App() {
       refresh = false,
       ttlMs = CLIENT_CACHE_TTL_MS,
     ): Promise<{ ok: boolean; data: any }> => {
-      const targetUrl = buildCdnNukibooksUrl(subpathAndQuery, config.cdnBaseUrl);
+      const workerBase =
+        normalizeApiBase(config.nukibooksWorkerUrl) || normalizeApiBase(config.cdnBaseUrl);
+      const targetUrl = buildCdnNukibooksUrl(subpathAndQuery, workerBase);
       const cacheKey = `cf:${targetUrl}`;
       const cache = clientCacheRef.current;
       if (!refresh) {
@@ -412,6 +431,11 @@ export default function App() {
       try {
         data = JSON.parse(rawText);
       } catch {
+        if (rawText.includes('1101')) {
+          throw new Error(
+            `HTTP ${res.status}: Cloudflare Worker (${workerBase}) で実行エラー (1101) が発生しました。cloudflare/cdn-worker.js を再デプロイしてください`,
+          );
+        }
         throw new Error(`HTTP ${res.status}: Cloudflare Worker 応答を解析できませんでした`);
       }
 
@@ -425,7 +449,7 @@ export default function App() {
       }
       return { ok: res.ok, data };
     },
-    [config.cdnBaseUrl, buildEdgeWorkerHeaders],
+    [config.nukibooksWorkerUrl, config.cdnBaseUrl, buildEdgeWorkerHeaders],
   );
 
   const handleConfirmAge = () => {
@@ -929,7 +953,8 @@ export default function App() {
         if (type) params.set('type', type);
         if (q) params.set('q', q);
         const useCfEdgeNukibooks =
-          !isGasRuntime(config.apiBaseUrl) && Boolean(normalizeApiBase(config.cdnBaseUrl));
+          !isGasRuntime(config.apiBaseUrl) &&
+          Boolean(normalizeApiBase(config.nukibooksWorkerUrl) || normalizeApiBase(config.cdnBaseUrl));
         const { ok, data } = useCfEdgeNukibooks
           ? await fetchCachedNukibooksCfJson(
               `/list?${params.toString()}`,
@@ -957,7 +982,13 @@ export default function App() {
         setLoadingNukibooks(false);
       }
     },
-    [config.apiBaseUrl, config.cdnBaseUrl, fetchCachedApiJson, fetchCachedNukibooksCfJson],
+    [
+      config.apiBaseUrl,
+      config.cdnBaseUrl,
+      config.nukibooksWorkerUrl,
+      fetchCachedApiJson,
+      fetchCachedNukibooksCfJson,
+    ],
   );
 
   const loadMangaraw = useCallback(
@@ -1480,7 +1511,7 @@ export default function App() {
       const useCfEdgeNukibooks =
         site === 'nukibooks' &&
         !isGasRuntime(config.apiBaseUrl) &&
-        Boolean(normalizeApiBase(config.cdnBaseUrl));
+        Boolean(normalizeApiBase(config.nukibooksWorkerUrl) || normalizeApiBase(config.cdnBaseUrl));
       const { ok, data } = useCfEdgeNukibooks
         ? await fetchCachedNukibooksCfJson(
             `/detail?${params.toString()}`,
@@ -2007,6 +2038,7 @@ export default function App() {
             buildHeaders={buildHeaders}
             apiBaseUrl={config.apiBaseUrl}
             cdnBaseUrl={config.cdnBaseUrl}
+            nukibooksWorkerUrl={config.nukibooksWorkerUrl}
             chapterNav={
               lastGallerySite === 'mangaraw' &&
               mangarawSelectedManga &&
@@ -2361,6 +2393,41 @@ export default function App() {
                 </p>
               </div>
 
+              <div className="space-y-2">
+                <label
+                  htmlFor="nukibooks-worker-url"
+                  className="block text-sm font-medium text-zinc-200"
+                >
+                  NukiBooks 専用 Cloudflare Worker URL（/api/cf/nukibooks/*）
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    id="nukibooks-worker-url"
+                    type="url"
+                    value={config.nukibooksWorkerUrl}
+                    onChange={(e) =>
+                      setConfig((prev) => ({ ...prev, nukibooksWorkerUrl: e.target.value }))
+                    }
+                    placeholder="https://nuki.a226219171717.workers.dev"
+                    className="flex-1 min-w-[240px] rounded-lg border border-zinc-800 bg-[#0A0D14] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  />
+                  {config.nukibooksWorkerUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig((prev) => ({ ...prev, nukibooksWorkerUrl: '' }))
+                      }
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 whitespace-nowrap"
+                    >
+                      クリア
+                    </button>
+                  )}
+                </div>
+                <p className="text-xs text-zinc-500 leading-relaxed">
+                  NukiBooks の一覧・作品詳細・ページ画像の Base64 取得をこの Worker 経由で実行します（他サイトの CDN 配信には影響しません）。
+                </p>
+              </div>
+
               <div className="flex items-center justify-between text-sm">
                 <span className="text-zinc-300">サーバー環境変数 FLARESOLVERR_URL</span>
                 <span className="font-mono text-xs text-zinc-400">
@@ -2441,6 +2508,7 @@ export default function App() {
                     setConfig({
                       apiBaseUrl: DEFAULT_WORKER_API_BASE,
                       cdnBaseUrl: DEFAULT_CDN_BASE,
+                      nukibooksWorkerUrl: DEFAULT_NUKIBOOKS_WORKER_BASE,
                       flareSolverrUrl: '',
                       userAgent: '',
                       cookie: '',

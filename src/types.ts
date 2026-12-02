@@ -138,6 +138,7 @@ export interface ExtractedVideoDetail {
 export interface ConnectionConfig {
   apiBaseUrl: string;
   cdnBaseUrl: string;
+  nukibooksWorkerUrl: string;
   flareSolverrUrl: string;
   userAgent: string;
   cookie: string;

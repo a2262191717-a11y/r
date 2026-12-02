@@ -4,6 +4,11 @@ export const DEFAULT_CDN_BASE = normalizeApiBase(
     ? String(import.meta.env.VITE_CDN_BASE_URL ?? '')
     : '',
 );
+export const DEFAULT_NUKIBOOKS_WORKER_BASE = normalizeApiBase(
+  (typeof import.meta !== 'undefined' && import.meta.env
+    ? String(import.meta.env.VITE_NUKIBOOKS_WORKER_URL ?? '')
+    : '') || 'https://nuki.a226219171717.workers.dev',
+);
 
 export function normalizeApiBase(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -118,10 +123,10 @@ export function buildCdnDownloadUrl(
 
 export function buildCdnNukibooksUrl(
   subpath: string,
-  cdnBaseUrl?: string,
+  workerOrCdnBaseUrl?: string,
 ): string {
-  const cdn = normalizeApiBase(cdnBaseUrl ?? DEFAULT_CDN_BASE);
-  if (!cdn) return '';
+  const base = normalizeApiBase(workerOrCdnBaseUrl ?? DEFAULT_NUKIBOOKS_WORKER_BASE);
+  if (!base) return '';
   const cleanPath = subpath.startsWith('/') ? subpath : `/${subpath}`;
-  return `${cdn}/api/cf/nukibooks${cleanPath}`;
+  return `${base}/api/cf/nukibooks${cleanPath}`;
 }

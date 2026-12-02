@@ -567,6 +567,7 @@ export function createApiApp(): express.Express {
       ok: true,
       hasServerFlareSolverr: Boolean(process.env.FLARESOLVERR_URL?.trim()),
       cdnBaseUrl: normalizeCdnBaseUrl(process.env.CDN_BASE_URL || ''),
+      nukibooksWorkerUrl: normalizeCdnBaseUrl(process.env.NUKIBOOKS_WORKER_URL || ''),
       isRender: Boolean(process.env.RENDER),
     });
   });

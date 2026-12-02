@@ -142,7 +142,7 @@ function validateExternalUrl(rawUrl, opts = {}) {
   }
   if (Array.isArray(opts.allowedHosts) && opts.allowedHosts.length > 0) {
     const host = parsed.hostname.toLowerCase();
-    const matched = opts.allowedHosts.コードをここのチャットに貼ってsome((allowed) => {
+    const matched = opts.allowedHosts.some((allowed) => {
       const a = allowed.toLowerCase();
       return host === a || host.endsWith(`.${a}`);
     });

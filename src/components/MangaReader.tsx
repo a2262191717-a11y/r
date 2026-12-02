@@ -17,6 +17,7 @@ import {
   buildCdnImageUrl,
   buildCdnNukibooksUrl,
   DEFAULT_CDN_BASE,
+  DEFAULT_NUKIBOOKS_WORKER_BASE,
   normalizeApiBase,
 } from '../utils/apiBase';
 import { apiFetch, isGasRuntime } from '../utils/gasTransport';
@@ -41,6 +42,7 @@ interface MangaReaderProps {
   buildHeaders: () => Record<string, string>;
   apiBaseUrl: string;
   cdnBaseUrl?: string;
+  nukibooksWorkerUrl?: string;
   chapterNav?: MangaChapterNav | null;
 }
 
@@ -87,13 +89,15 @@ export function MangaReader({
   buildHeaders,
   apiBaseUrl,
   cdnBaseUrl = DEFAULT_CDN_BASE,
+  nukibooksWorkerUrl = DEFAULT_NUKIBOOKS_WORKER_BASE,
   chapterNav,
 }: MangaReaderProps) {
   const isCdnMode = !isGasRuntime(apiBaseUrl);
-  const normalizedCdnBase = normalizeApiBase(cdnBaseUrl);
+  const normalizedNukibooksWorker =
+    normalizeApiBase(nukibooksWorkerUrl) || normalizeApiBase(cdnBaseUrl);
   const isNukibooksCfBase64 =
     isCdnMode &&
-    Boolean(normalizedCdnBase) &&
+    Boolean(normalizedNukibooksWorker) &&
     (manga?.referer || '').includes('nukibooks.com');
   const useDirectCdnImages = isCdnMode && !isNukibooksCfBase64;
 
@@ -157,7 +161,7 @@ export function MangaReader({
   const fetchPagesBatch = useCallback(
     async (urls: string[], referer: string, signal?: AbortSignal) => {
       if (isNukibooksCfBase64) {
-        const cfPagesUrl = buildCdnNukibooksUrl('/pages', normalizedCdnBase);
+        const cfPagesUrl = buildCdnNukibooksUrl('/pages', normalizedNukibooksWorker);
         if (!cfPagesUrl) return [];
         const rawHeaders = buildHeaders();
         const cfHeaders: Record<string, string> = {
@@ -208,7 +212,7 @@ export function MangaReader({
         (img) => Boolean(img.base64) && SAFE_BASE64_IMAGE_RE.test(img.base64),
       );
     },
-    [apiBaseUrl, buildHeaders, isNukibooksCfBase64, normalizedCdnBase],
+    [apiBaseUrl, buildHeaders, isNukibooksCfBase64, normalizedNukibooksWorker],
   );
 
   useEffect(() => {
