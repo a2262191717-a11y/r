@@ -17,6 +17,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type {
+  ActiveTab,
   DownloadQueueItem,
   GenreItem,
   MangaCardItem,
@@ -29,6 +30,7 @@ import type {
 } from '../types';
 import { buildCdnImageUrl, DEFAULT_CDN_BASE } from '../utils/apiBase';
 import { gasProxyImageDataUrl, isGasRuntime } from '../utils/gasTransport';
+import { CloudflareNotice } from './CloudflareNotice';
 
 const SAFE_BASE64_IMAGE_RE =
   /^data:image\/(jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
@@ -456,6 +458,12 @@ interface SiteBrowserViewProps {
   onLoadMinh: (opts: { category?: string; q?: string; page?: number; refresh?: boolean }) => void;
   // Shared Novel opener
   onOpenNovel: (site: 'hken' | 'minh', item: NovelCardItem) => void;
+  // Inline Cloudflare / error notice inside the active browser view
+  cfBlock?: { message: string; targetUrl?: string } | null;
+  errorMessage?: string;
+  onNavigateTab?: (tab: ActiveTab) => void;
+  onRetryActiveSite?: () => void;
+  onClearError?: () => void;
 }
 
 export function SiteBrowserView({
@@ -577,10 +585,67 @@ export function SiteBrowserView({
   loadingMinh,
   onLoadMinh,
   onOpenNovel,
+  cfBlock = null,
+  errorMessage = '',
+  onNavigateTab,
+  onRetryActiveSite,
+  onClearError,
 }: SiteBrowserViewProps) {
   const [genreFilter, setGenreFilter] = useState('');
   const [searchDraft, setSearchDraft] = useState('');
   const [mangarawChapterOrder, setMangarawChapterOrder] = useState<'desc' | 'asc'>('desc');
+
+  const hasInlineNotice = Boolean(cfBlock || errorMessage);
+  const activeSiteEmptyHandled =
+    (activeSite === 'missav' && !loadingMissav && missavVideos.length === 0) ||
+    (activeSite === 'xvideos' && !loadingXvideos && xvideosVideos.length === 0) ||
+    (activeSite === 'jable' && !loadingJable && jableVideos.length === 0) ||
+    (activeSite === 'xszav' && !loadingXszav && xszavVideos.length === 0) ||
+    (activeSite === 'twrank' && !loadingTwrank && twrankVideos.length === 0) ||
+    (activeSite === 'pornhub' && !loadingPornhub && pornhubVideos.length === 0) ||
+    (activeSite === 'momonga' && !loadingMomonga && momongaItems.length === 0) ||
+    (activeSite === 'hitomi' && !loadingHitomi && hitomiItems.length === 0) ||
+    (activeSite === 'nukibooks' && !loadingNukibooks && nukibooksItems.length === 0) ||
+    (activeSite === 'mangaraw' && !mangarawSelectedManga && !loadingMangaraw && mangarawItems.length === 0) ||
+    (activeSite === 'pashalism' && !loadingPashalism && pashalismItems.length === 0) ||
+    (activeSite === 'eropuru' &&
+      !loadingEropuru &&
+      eropuruCollections.length === 0 &&
+      eropuruItems.length === 0) ||
+    (activeSite === 'nijigazo' && !loadingNijigazo && nijigazoItems.length === 0) ||
+    (activeSite === 'hken' && !loadingHken && hkenItems.length === 0) ||
+    (activeSite === 'minh' && !loadingMinh && minhItems.length === 0) ||
+    (activeSite === 'njavtv' &&
+      ((njavSelectedGenre || njavQuery || njavVideos.length > 0)
+        ? !loadingNjavVideos && njavVideos.length === 0
+        : !loadingNjavGenres && njavGenres.length === 0));
+
+  const renderInlineNotice = () => (
+    <div className="space-y-3">
+      {cfBlock && (
+        <CloudflareNotice
+          message={cfBlock.message}
+          targetUrl={cfBlock.targetUrl}
+          onNavigate={(tab) => onNavigateTab?.(tab)}
+          onRetry={onRetryActiveSite}
+        />
+      )}
+      {errorMessage && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 px-5 py-3.5 text-sm text-rose-200 flex items-center justify-between gap-4">
+          <span>{errorMessage}</span>
+          {onClearError && (
+            <button
+              type="button"
+              onClick={onClearError}
+              className="text-xs text-rose-300 hover:text-white whitespace-nowrap shrink-0"
+            >
+              閉じる
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
   useEffect(() => {
     if (activeSite === 'missav') setSearchDraft(missavQuery);
@@ -698,6 +763,7 @@ export function SiteBrowserView({
       );
     }
     if (videos.length === 0) {
+      if (hasInlineNotice) return renderInlineNotice();
       return (
         <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
           <FolderSearch className="w-8 h-8 text-zinc-600 mx-auto" />
@@ -802,6 +868,7 @@ export function SiteBrowserView({
       );
     }
     if (items.length === 0) {
+      if (hasInlineNotice) return renderInlineNotice();
       return (
         <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
           <BookOpenText className="w-8 h-8 text-zinc-600 mx-auto" />
@@ -924,6 +991,8 @@ export function SiteBrowserView({
           </form>
         )}
       </div>
+
+      {hasInlineNotice && !activeSiteEmptyHandled && renderInlineNotice()}
 
       {/* MISSAV VIEW */}
       {activeSite === 'missav' && (
@@ -1379,10 +1448,14 @@ export function SiteBrowserView({
               <span className="text-sm">漫画一覧を取得しサムネイルを Base64 変換中...</span>
             </div>
           ) : momongaItems.length === 0 ? (
-            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-              <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
-              <p className="text-sm text-zinc-300">漫画作品が見つかりませんでした。</p>
-            </div>
+            hasInlineNotice ? (
+              renderInlineNotice()
+            ) : (
+              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm text-zinc-300">漫画作品が見つかりませんでした。</p>
+              </div>
+            )
           ) : (
             <div className="space-y-6">
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
@@ -1484,10 +1557,14 @@ export function SiteBrowserView({
               <span className="text-sm">Hitomi.la 一覧を取得しサムネイルを Base64 変換中...</span>
             </div>
           ) : hitomiItems.length === 0 ? (
-            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-              <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
-              <p className="text-sm text-zinc-300">作品が見つかりませんでした。</p>
-            </div>
+            hasInlineNotice ? (
+              renderInlineNotice()
+            ) : (
+              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm text-zinc-300">作品が見つかりませんでした。</p>
+              </div>
+            )
           ) : (
             <div className="space-y-6">
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
@@ -1617,10 +1694,14 @@ export function SiteBrowserView({
               <span className="text-sm">NukiBooks 一覧を取得しサムネイルを Base64 変換中...</span>
             </div>
           ) : nukibooksItems.length === 0 ? (
-            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-              <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
-              <p className="text-sm text-zinc-300">作品が見つかりませんでした。</p>
-            </div>
+            hasInlineNotice ? (
+              renderInlineNotice()
+            ) : (
+              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm text-zinc-300">作品が見つかりませんでした。</p>
+              </div>
+            )
           ) : (
             <div className="space-y-6">
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
@@ -1942,10 +2023,14 @@ export function SiteBrowserView({
                   <span className="text-sm">MangaRaw 一覧を取得しサムネイルを Base64 変換中...</span>
                 </div>
               ) : mangarawItems.length === 0 ? (
-                <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-                  <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
-                  <p className="text-sm text-zinc-300">作品が見つかりませんでした。</p>
-                </div>
+                hasInlineNotice ? (
+                  renderInlineNotice()
+                ) : (
+                  <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                    <BookOpen className="w-8 h-8 text-zinc-600 mx-auto" />
+                    <p className="text-sm text-zinc-300">作品が見つかりませんでした。</p>
+                  </div>
+                )
               ) : (
                 <div className="space-y-6">
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
@@ -2055,10 +2140,14 @@ export function SiteBrowserView({
               <span className="text-sm">記事一覧を取得しサムネイルを Base64 変換中...</span>
             </div>
           ) : pashalismItems.length === 0 ? (
-            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-              <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
-              <p className="text-sm text-zinc-300">記事が見つかりませんでした。</p>
-            </div>
+            hasInlineNotice ? (
+              renderInlineNotice()
+            ) : (
+              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm text-zinc-300">記事が見つかりませんでした。</p>
+              </div>
+            )
           ) : (
             <div className="space-y-6">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
@@ -2193,10 +2282,14 @@ export function SiteBrowserView({
               <span className="text-sm">エロプルを取得しサムネイルを Base64 変換中...</span>
             </div>
           ) : eropuruCollections.length === 0 && eropuruItems.length === 0 ? (
-            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-              <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
-              <p className="text-sm text-zinc-300">ギャラリー項目を取得できませんでした。</p>
-            </div>
+            hasInlineNotice ? (
+              renderInlineNotice()
+            ) : (
+              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm text-zinc-300">ギャラリー項目を取得できませんでした。</p>
+              </div>
+            )
           ) : (
             <div className="space-y-8">
               {eropuruCollections.length > 0 && (
@@ -2335,10 +2428,14 @@ export function SiteBrowserView({
               <span className="text-sm">虹画像の一覧を取得しサムネイルを Base64 変換中...</span>
             </div>
           ) : nijigazoItems.length === 0 ? (
-            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
-              <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
-              <p className="text-sm text-zinc-300">記事が見つかりませんでした。</p>
-            </div>
+            hasInlineNotice ? (
+              renderInlineNotice()
+            ) : (
+              <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-10 text-center space-y-2">
+                <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm text-zinc-300">記事が見つかりませんでした。</p>
+              </div>
+            )
           ) : (
             <div className="space-y-6">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
@@ -2617,6 +2714,8 @@ export function SiteBrowserView({
                     );
                   })}
               </div>
+            ) : !njavSelectedGenre && !njavVideos.length && hasInlineNotice ? (
+              renderInlineNotice()
             ) : null)}
 
           {(njavSelectedGenre || njavQuery || njavVideos.length > 0) &&

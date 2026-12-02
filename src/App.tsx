@@ -1547,11 +1547,15 @@ export default function App() {
   );
 
   const handleSelectSite = (site: SiteId) => {
+    const enteringBrowse = activeTab !== 'browse';
     setActiveSite(site);
     setActiveTab('browse');
     setErrorMessage('');
     setCfBlock(null);
     ensureSiteLoaded(site);
+    if (enteringBrowse && typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
   };
 
   // --- Video, Gallery & Novel Openers ---
@@ -2000,8 +2004,8 @@ export default function App() {
       </header>
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-6 py-8 space-y-8">
-        {/* Global Error / Cloudflare Banner */}
-        {cfBlock && (
+        {/* Global Error / Cloudflare Banner (outside browse tab; browse renders inline in active site view) */}
+        {activeTab !== 'browse' && cfBlock && (
           <CloudflareNotice
             message={cfBlock.message}
             targetUrl={cfBlock.targetUrl}
@@ -2013,7 +2017,7 @@ export default function App() {
           />
         )}
 
-        {errorMessage && (
+        {activeTab !== 'browse' && errorMessage && (
           <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 px-5 py-3.5 text-sm text-rose-200 flex items-center justify-between gap-4">
             <span>{errorMessage}</span>
             <button
@@ -2157,6 +2161,11 @@ export default function App() {
             loadingMinh={loadingMinh}
             onLoadMinh={(opts) => void loadMinh(opts)}
             onOpenNovel={(site, item) => void openNovel(site, item)}
+            cfBlock={cfBlock}
+            errorMessage={errorMessage}
+            onNavigateTab={(tab) => setActiveTab(tab)}
+            onRetryActiveSite={() => ensureSiteLoaded(activeSite, true)}
+            onClearError={() => setErrorMessage('')}
           />
         )}
 

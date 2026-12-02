@@ -2565,6 +2565,77 @@ test('15. Dedicated Nijigazo Cloudflare Worker Base64-only edge endpoints (isola
       ctx,
     );
     assert.equal(ssrfRes.status, 400);
+
+    // 6. Cloudflare challenge detection + FlareSolverr cookie/UA passthrough to Base64 images
+    let lastProtectedImgCookie = '';
+    let lastProtectedImgUa = '';
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const hdrs = new Headers(
+        input instanceof Request ? input.headers : (init?.headers as HeadersInit | undefined),
+      );
+      if (targetUrl === 'https://niji-gazo.com/page/2/') {
+        return new Response('<html><title>Just a moment...</title></html>', {
+          status: 403,
+          headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' },
+        });
+      }
+      if (targetUrl === 'https://solver.example.test/v1') {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            solution: {
+              url: 'https://niji-gazo.com/page/2/',
+              status: 200,
+              userAgent: 'SolvedNijiUA/1.0',
+              cookies: [{ name: 'cf_clearance', value: 'niji-cf-ok' }],
+              response: `<html><body><article><img src="https://niji-gazo.com/wp-content/uploads/cf-cov.png" /><h2><a href="https://niji-gazo.com/archives/606">CF Solved Post</a></h2></article></body></html>`,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (targetUrl === 'https://niji-gazo.com/wp-content/uploads/cf-cov.png') {
+        lastProtectedImgCookie = hdrs.get('cookie') || '';
+        lastProtectedImgUa = hdrs.get('user-agent') || '';
+        return new Response(TINY_PNG, {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      return savedFetch(input, init);
+    }) as typeof fetch;
+
+    const blockedRes = await nijiWorkerMod.default.fetch(
+      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/list?page=2'),
+      workerEnv,
+      ctx,
+    );
+    assert.equal(blockedRes.status, 200);
+    const blockedJson = (await blockedRes.json()) as { ok?: boolean; cloudflareBlocked?: boolean };
+    assert.equal(blockedJson.ok, false);
+    assert.equal(blockedJson.cloudflareBlocked, true);
+
+    const solvedRes = await nijiWorkerMod.default.fetch(
+      new Request('https://niji-cf.example.workers.dev/api/cf/nijigazo/list?page=2', {
+        headers: { 'X-FlareSolverr-Url': 'https://solver.example.test/v1' },
+      }),
+      workerEnv,
+      ctx,
+    );
+    await Promise.all(pendingWaits.splice(0));
+    assert.equal(solvedRes.status, 200);
+    const solvedJson = (await solvedRes.json()) as {
+      ok?: boolean;
+      items: Array<{ id: string; title: string; thumbnail: string }>;
+    };
+    assert.equal(solvedJson.ok, true);
+    assert.equal(solvedJson.items.length, 1);
+    assert.equal(solvedJson.items[0].title, 'CF Solved Post');
+    assert.ok(solvedJson.items[0].thumbnail.startsWith('data:image/png;base64,'));
+    assert.ok(lastProtectedImgCookie.includes('cf_clearance=niji-cf-ok'));
+    assert.equal(lastProtectedImgUa, 'SolvedNijiUA/1.0');
   } finally {
     delete (globalThis as unknown as Record<string, unknown>).caches;
     globalThis.fetch = originalFetch;

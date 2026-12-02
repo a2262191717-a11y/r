@@ -551,6 +551,32 @@ function parseNijigazoDetailHtml(html, sourceUrl) {
 
 // --- Direct Cloudflare Edge Fetchers (HTML + Base64 Images) ---
 
+const cfSessionCache = new Map();
+const CF_SESSION_TTL_MS = 20 * 60 * 1000;
+
+function getCachedCfSession(hostname = 'niji-gazo.com') {
+  const hit = cfSessionCache.get(String(hostname || 'niji-gazo.com').toLowerCase());
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    cfSessionCache.delete(String(hostname || 'niji-gazo.com').toLowerCase());
+    return null;
+  }
+  return { cookie: hit.cookie, userAgent: hit.userAgent };
+}
+
+function saveCachedCfSession(cookie, userAgent, hostname = 'niji-gazo.com') {
+  if (!cookie) return;
+  const entry = {
+    cookie: String(cookie).slice(0, 4096),
+    userAgent: String(userAgent || DEFAULT_BROWSER_UA).trim() || DEFAULT_BROWSER_UA,
+    expiresAt: Date.now() + CF_SESSION_TTL_MS,
+  };
+  const key = String(hostname || 'niji-gazo.com').toLowerCase();
+  cfSessionCache.set(key, entry);
+  cfSessionCache.set('niji-gazo.com', entry);
+  cfSessionCache.set('www.niji-gazo.com', entry);
+}
+
 function readClientOverrides(request, env) {
   const customUa = (request.headers.get('x-custom-ua') || '').trim();
   const customCookie = (request.headers.get('x-custom-cookie') || '').trim();
@@ -558,6 +584,7 @@ function readClientOverrides(request, env) {
   const envSolver = String((env && env.FLARESOLVERR_URL) || '').trim();
   return {
     userAgent: customUa || DEFAULT_BROWSER_UA,
+    hasCustomUa: Boolean(customUa),
     cookie: customCookie,
     flareSolverrUrl: headerSolver || envSolver,
   };
@@ -577,7 +604,7 @@ function isCloudflareChallenge(status, html, headers) {
   );
 }
 
-async function fetchViaFlareSolverr(flareSolverrUrl, targetUrl) {
+async function fetchViaFlareSolverr(flareSolverrUrl, targetUrl, fallbackUserAgent = DEFAULT_BROWSER_UA) {
   try {
     validateExternalUrl(flareSolverrUrl, {});
   } catch {
@@ -599,10 +626,33 @@ async function fetchViaFlareSolverr(flareSolverrUrl, targetUrl) {
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.status === 'ok' && data.solution && typeof data.solution.response === 'string') {
+      let solvedCookie = '';
+      if (Array.isArray(data.solution.cookies) && data.solution.cookies.length > 0) {
+        solvedCookie = data.solution.cookies
+          .filter((c) => c && c.name && c.value)
+          .map((c) => `${c.name}=${c.value}`)
+          .join('; ')
+          .slice(0, 4096);
+      }
+      const solvedUa =
+        typeof data.solution.userAgent === 'string' && data.solution.userAgent.trim()
+          ? data.solution.userAgent.trim()
+          : fallbackUserAgent;
+      const finalUrl = data.solution.url || targetUrl;
+      let finalHost = 'niji-gazo.com';
+      try {
+        finalHost = new URL(finalUrl).hostname.toLowerCase();
+      } catch {
+        // keep default host
+      }
+      if (solvedCookie) {
+        saveCachedCfSession(solvedCookie, solvedUa, finalHost);
+      }
       return {
         ok: true,
         html: data.solution.response,
-        finalUrl: data.solution.url || targetUrl,
+        finalUrl,
+        cfSession: solvedCookie ? { cookie: solvedCookie, userAgent: solvedUa } : null,
       };
     }
   } catch {
@@ -619,15 +669,21 @@ async function fetchNijigazoHtmlEdge(targetUrl, request, env) {
     requireHttps: true,
   });
   const overrides = readClientOverrides(request, env);
+  const targetHost = validated.hostname.toLowerCase();
+  const cachedCf = !overrides.cookie ? getCachedCfSession(targetHost) : null;
+  const activeCookie = overrides.cookie || cachedCf?.cookie || '';
+  const activeUserAgent = overrides.hasCustomUa
+    ? overrides.userAgent
+    : cachedCf?.userAgent || overrides.userAgent;
 
   const reqHeaders = new Headers({
-    'User-Agent': overrides.userAgent,
+    'User-Agent': activeUserAgent,
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
     Referer: NIJIGAZO_REFERER,
   });
-  if (overrides.cookie) {
-    reqHeaders.set('Cookie', overrides.cookie);
+  if (activeCookie) {
+    reqHeaders.set('Cookie', activeCookie);
   }
 
   const controller = new AbortController();
@@ -642,8 +698,15 @@ async function fetchNijigazoHtmlEdge(targetUrl, request, env) {
     const html = await res.text();
     const blocked = isCloudflareChallenge(res.status, html, res.headers);
     if (!res.ok || blocked) {
+      if (blocked && cachedCf) {
+        cfSessionCache.delete(targetHost);
+      }
       if (blocked && overrides.flareSolverrUrl) {
-        const solved = await fetchViaFlareSolverr(overrides.flareSolverrUrl, validated.toString());
+        const solved = await fetchViaFlareSolverr(
+          overrides.flareSolverrUrl,
+          validated.toString(),
+          overrides.userAgent,
+        );
         if (solved) return solved;
       }
       if (blocked) {
@@ -665,6 +728,7 @@ async function fetchNijigazoHtmlEdge(targetUrl, request, env) {
       ok: true,
       html,
       finalUrl: res.url || validated.toString(),
+      cfSession: activeCookie ? { cookie: activeCookie, userAgent: activeUserAgent } : null,
     };
   } catch (err) {
     return {
@@ -836,7 +900,15 @@ async function handleCloudflareNijigazoRoute(request, reqUrl, env, ctx) {
   const pathname = reqUrl.pathname;
   const overrides = readClientOverrides(request, env);
   const refresh = reqUrl.searchParams.get('refresh') === '1';
-  const fetchOpts = { ...overrides, refresh };
+  const cachedCf = !overrides.cookie ? getCachedCfSession('niji-gazo.com') : null;
+  const fetchOpts = {
+    ...overrides,
+    cookie: overrides.cookie || cachedCf?.cookie || '',
+    userAgent: overrides.hasCustomUa
+      ? overrides.userAgent
+      : cachedCf?.userAgent || overrides.userAgent,
+    refresh,
+  };
 
   if (
     (pathname === '/api/cf/nijigazo/health' || pathname === '/api/cf/health') &&
@@ -967,6 +1039,15 @@ async function handleCloudflareNijigazoRoute(request, reqUrl, env, ctx) {
     }
 
     const parsed = parseNijigazoListHtml(htmlRes.html, page);
+    const imgFetchOpts = htmlRes.cfSession
+      ? {
+          ...fetchOpts,
+          cookie: fetchOpts.cookie || htmlRes.cfSession.cookie,
+          userAgent: overrides.hasCustomUa
+            ? fetchOpts.userAgent
+            : htmlRes.cfSession.userAgent || fetchOpts.userAgent,
+        }
+      : fetchOpts;
     const thumbTargets = parsed.items
       .slice(0, 24)
       .map((item) => item.thumbnail)
@@ -974,7 +1055,7 @@ async function handleCloudflareNijigazoRoute(request, reqUrl, env, ctx) {
     const thumbResults = await fetchImagesBase64BatchEdge(
       thumbTargets,
       NIJIGAZO_REFERER,
-      fetchOpts,
+      imgFetchOpts,
       ctx,
       6,
     );
@@ -1030,13 +1111,22 @@ async function handleCloudflareNijigazoRoute(request, reqUrl, env, ctx) {
     }
 
     const detail = parseNijigazoDetailHtml(htmlRes.html, htmlRes.finalUrl);
+    const imgFetchOpts = htmlRes.cfSession
+      ? {
+          ...fetchOpts,
+          cookie: fetchOpts.cookie || htmlRes.cfSession.cookie,
+          userAgent: overrides.hasCustomUa
+            ? fetchOpts.userAgent
+            : htmlRes.cfSession.userAgent || fetchOpts.userAgent,
+        }
+      : fetchOpts;
 
     let posterBase64 = '';
     if (detail.video.poster) {
       const posterRes = await fetchImageBase64Edge(
         detail.video.poster,
         NIJIGAZO_REFERER,
-        fetchOpts,
+        imgFetchOpts,
         ctx,
       );
       if (posterRes.ok && posterRes.base64) {
@@ -1048,7 +1138,7 @@ async function handleCloudflareNijigazoRoute(request, reqUrl, env, ctx) {
     const initialResults = await fetchImagesBase64BatchEdge(
       initialTargets,
       NIJIGAZO_REFERER,
-      fetchOpts,
+      imgFetchOpts,
       ctx,
       6,
     );
