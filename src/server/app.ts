@@ -423,6 +423,11 @@ function resolveNukibooksWorkerBase(): string {
   return normalizeCdnBaseUrl(raw || DEFAULT_NUKIBOOKS_WORKER_URL);
 }
 
+function resolveNijigazoWorkerBase(): string {
+  const raw = (process.env.NIJIGAZO_WORKER_URL || '').trim();
+  return normalizeCdnBaseUrl(raw);
+}
+
 function buildWorkerForwardHeaders(req: Request): Record<string, string> {
   const headers: Record<string, string> = {};
   const solver = req.header('x-flaresolverr-url');
@@ -586,6 +591,7 @@ export function createApiApp(): express.Express {
       hasServerFlareSolverr: Boolean(process.env.FLARESOLVERR_URL?.trim()),
       cdnBaseUrl: normalizeCdnBaseUrl(process.env.CDN_BASE_URL || ''),
       nukibooksWorkerUrl: resolveNukibooksWorkerBase(),
+      nijigazoWorkerUrl: resolveNijigazoWorkerBase(),
       isRender: Boolean(process.env.RENDER),
     });
   });
@@ -2351,6 +2357,30 @@ export function createApiApp(): express.Express {
         targetUrl = u.toString();
       }
 
+      const nijigazoWorkerBase = resolveNijigazoWorkerBase();
+      if (nijigazoWorkerBase) {
+        try {
+          const workerParams = new URLSearchParams({ page: String(page) });
+          if (q) workerParams.set('q', q);
+          if (String(req.query.refresh ?? '') === '1') workerParams.set('refresh', '1');
+          const workerRes = await fetch(
+            `${nijigazoWorkerBase}/api/cf/nijigazo/list?${workerParams.toString()}`,
+            {
+              method: 'GET',
+              headers: buildWorkerForwardHeaders(req),
+              signal: AbortSignal.timeout(20000),
+            },
+          );
+          const workerJson = (await workerRes.json()) as Record<string, unknown>;
+          if (workerRes.ok && typeof workerJson?.ok === 'boolean') {
+            res.json(workerJson);
+            return;
+          }
+        } catch {
+          // Fall back to direct origin fetch if worker is unreachable
+        }
+      }
+
       await respondWithSiteCache(
         req,
         res,
@@ -2416,6 +2446,29 @@ export function createApiApp(): express.Express {
         allowedHosts: ['niji-gazo.com', 'www.niji-gazo.com'],
         requireHttps: true,
       });
+
+      const nijigazoWorkerBase = resolveNijigazoWorkerBase();
+      if (nijigazoWorkerBase) {
+        try {
+          const workerParams = new URLSearchParams({ url: validated.toString() });
+          if (String(req.query.refresh ?? '') === '1') workerParams.set('refresh', '1');
+          const workerRes = await fetch(
+            `${nijigazoWorkerBase}/api/cf/nijigazo/detail?${workerParams.toString()}`,
+            {
+              method: 'GET',
+              headers: buildWorkerForwardHeaders(req),
+              signal: AbortSignal.timeout(25000),
+            },
+          );
+          const workerJson = (await workerRes.json()) as Record<string, unknown>;
+          if (workerRes.ok && typeof workerJson?.ok === 'boolean') {
+            res.json(workerJson);
+            return;
+          }
+        } catch {
+          // Fall back to direct origin fetch if worker is unreachable
+        }
+      }
 
       await respondWithSiteCache(
         req,
@@ -2833,9 +2886,32 @@ export function createApiApp(): express.Express {
       }
 
       const workerBase = resolveNukibooksWorkerBase();
+      const nijigazoWorkerBase = resolveNijigazoWorkerBase();
       if (workerBase && referer.includes('nukibooks.com')) {
         try {
           const workerRes = await fetch(`${workerBase}/api/cf/nukibooks/pages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...buildWorkerForwardHeaders(req),
+            },
+            body: JSON.stringify({ urls: safeUrls, referer }),
+            signal: AbortSignal.timeout(25000),
+          });
+          const workerJson = (await workerRes.json()) as {
+            ok?: boolean;
+            images?: Array<{ url: string; base64: string }>;
+          };
+          if (workerRes.ok && workerJson?.ok && Array.isArray(workerJson.images)) {
+            res.json({ ok: true, images: workerJson.images });
+            return;
+          }
+        } catch {
+          // Fall back to direct batch fetch if worker is unreachable
+        }
+      } else if (nijigazoWorkerBase && referer.includes('niji-gazo.com')) {
+        try {
+          const workerRes = await fetch(`${nijigazoWorkerBase}/api/cf/nijigazo/pages`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

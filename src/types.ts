@@ -139,6 +139,7 @@ export interface ConnectionConfig {
   apiBaseUrl: string;
   cdnBaseUrl: string;
   nukibooksWorkerUrl: string;
+  nijigazoWorkerUrl: string;
   flareSolverrUrl: string;
   userAgent: string;
   cookie: string;

@@ -9,6 +9,11 @@ export const DEFAULT_NUKIBOOKS_WORKER_BASE = normalizeApiBase(
     ? String(import.meta.env.VITE_NUKIBOOKS_WORKER_URL ?? '')
     : '') || 'https://nuki.a226219171717.workers.dev',
 );
+export const DEFAULT_NIJIGAZO_WORKER_BASE = normalizeApiBase(
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? String(import.meta.env.VITE_NIJIGAZO_WORKER_URL ?? '')
+    : '',
+);
 
 export function normalizeApiBase(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -129,4 +134,14 @@ export function buildCdnNukibooksUrl(
   if (!base) return '';
   const cleanPath = subpath.startsWith('/') ? subpath : `/${subpath}`;
   return `${base}/api/cf/nukibooks${cleanPath}`;
+}
+
+export function buildCdnNijigazoUrl(
+  subpath: string,
+  workerBaseUrl?: string,
+): string {
+  const base = normalizeApiBase(workerBaseUrl ?? DEFAULT_NIJIGAZO_WORKER_BASE);
+  if (!base) return '';
+  const cleanPath = subpath.startsWith('/') ? subpath : `/${subpath}`;
+  return `${base}/api/cf/nijigazo${cleanPath}`;
 }

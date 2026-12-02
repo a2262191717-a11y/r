@@ -38,8 +38,10 @@ import type {
   VideoCardItem,
 } from './types';
 import {
+  buildCdnNijigazoUrl,
   buildCdnNukibooksUrl,
   DEFAULT_CDN_BASE,
+  DEFAULT_NIJIGAZO_WORKER_BASE,
   DEFAULT_NUKIBOOKS_WORKER_BASE,
   DEFAULT_WORKER_API_BASE,
   normalizeApiBase,
@@ -86,6 +88,7 @@ export default function App() {
     apiBaseUrl: DEFAULT_WORKER_API_BASE,
     cdnBaseUrl: DEFAULT_CDN_BASE,
     nukibooksWorkerUrl: DEFAULT_NUKIBOOKS_WORKER_BASE,
+    nijigazoWorkerUrl: DEFAULT_NIJIGAZO_WORKER_BASE,
     flareSolverrUrl: '',
     userAgent: '',
     cookie: '',
@@ -294,6 +297,7 @@ export default function App() {
     config.apiBaseUrl,
     config.cdnBaseUrl,
     config.nukibooksWorkerUrl,
+    config.nijigazoWorkerUrl,
     config.cookie,
     config.flareSolverrUrl,
     config.userAgent,
@@ -321,6 +325,7 @@ export default function App() {
           hasServerFlareSolverr?: boolean;
           cdnBaseUrl?: string;
           nukibooksWorkerUrl?: string;
+          nijigazoWorkerUrl?: string;
         }) => {
           setServerHasSolver(Boolean(data.hasServerFlareSolverr));
           const serverCdn =
@@ -329,11 +334,16 @@ export default function App() {
             typeof data.nukibooksWorkerUrl === 'string'
               ? data.nukibooksWorkerUrl.trim()
               : '';
-          if (serverCdn || serverNukiWorker) {
+          const serverNijiWorker =
+            typeof data.nijigazoWorkerUrl === 'string'
+              ? data.nijigazoWorkerUrl.trim()
+              : '';
+          if (serverCdn || serverNukiWorker || serverNijiWorker) {
             setConfig((prev) => ({
               ...prev,
               cdnBaseUrl: prev.cdnBaseUrl || serverCdn,
               nukibooksWorkerUrl: serverNukiWorker || prev.nukibooksWorkerUrl,
+              nijigazoWorkerUrl: prev.nijigazoWorkerUrl || serverNijiWorker,
             }));
           }
         },
@@ -453,6 +463,61 @@ export default function App() {
       return { ok: res.ok, data };
     },
     [config.nukibooksWorkerUrl, config.cdnBaseUrl, buildEdgeWorkerHeaders],
+  );
+
+  const fetchCachedNijigazoCfJson = useCallback(
+    async (
+      subpathAndQuery: string,
+      refresh = false,
+      ttlMs = CLIENT_CACHE_TTL_MS,
+    ): Promise<{ ok: boolean; data: any }> => {
+      const workerBase = normalizeApiBase(config.nijigazoWorkerUrl);
+      const targetUrl = buildCdnNijigazoUrl(subpathAndQuery, workerBase);
+      const cacheKey = `cf-njg:${targetUrl}`;
+      const cache = clientCacheRef.current;
+      if (!refresh) {
+        const hit = cache.get(cacheKey);
+        if (hit && hit.expiresAt > Date.now()) {
+          cache.delete(cacheKey);
+          cache.set(cacheKey, hit);
+          return { ok: true, data: hit.data };
+        }
+        if (hit) cache.delete(cacheKey);
+      }
+
+      const fetchUrl = refresh
+        ? `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}refresh=1`
+        : targetUrl;
+      const res = await fetch(fetchUrl, {
+        method: 'GET',
+        mode: 'cors',
+        credentials: 'omit',
+        headers: buildEdgeWorkerHeaders(),
+      });
+      const rawText = await res.text();
+      let data: any;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        if (rawText.includes('1101')) {
+          throw new Error(
+            `HTTP ${res.status}: 虹画像 Cloudflare Worker (${workerBase}) で実行エラー (1101) が発生しました。cloudflare/nijigazo-worker.js を再デプロイしてください`,
+          );
+        }
+        throw new Error(`HTTP ${res.status}: 虹画像 Cloudflare Worker 応答を解析できませんでした`);
+      }
+
+      if (res.ok && data?.ok) {
+        if (cache.has(cacheKey)) cache.delete(cacheKey);
+        cache.set(cacheKey, { data, expiresAt: Date.now() + ttlMs });
+        if (cache.size > CLIENT_CACHE_MAX_ENTRIES) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) cache.delete(oldestKey);
+        }
+      }
+      return { ok: res.ok, data };
+    },
+    [config.nijigazoWorkerUrl, buildEdgeWorkerHeaders],
   );
 
   const handleConfirmAge = () => {
@@ -1210,10 +1275,28 @@ export default function App() {
       try {
         const params = new URLSearchParams({ page: String(page) });
         if (q) params.set('q', q);
-        const { ok, data } = await fetchCachedApiJson(
-          `/api/sites/nijigazo/list?${params.toString()}`,
-          Boolean(opts.refresh),
-        );
+        const useCfEdgeNijigazo = Boolean(normalizeApiBase(config.nijigazoWorkerUrl));
+        let responsePair: { ok: boolean; data: any };
+        if (useCfEdgeNijigazo) {
+          try {
+            responsePair = await fetchCachedNijigazoCfJson(
+              `/list?${params.toString()}`,
+              Boolean(opts.refresh),
+            );
+          } catch (edgeErr) {
+            if (!isGasRuntime(config.apiBaseUrl)) throw edgeErr;
+            responsePair = await fetchCachedApiJson(
+              `/api/sites/nijigazo/list?${params.toString()}`,
+              Boolean(opts.refresh),
+            );
+          }
+        } else {
+          responsePair = await fetchCachedApiJson(
+            `/api/sites/nijigazo/list?${params.toString()}`,
+            Boolean(opts.refresh),
+          );
+        }
+        const { ok, data } = responsePair;
         if (!ok || !data.ok) {
           if (data.cloudflareBlocked) {
             setCfBlock({ message: data.error, targetUrl: data.targetUrl });
@@ -1232,7 +1315,12 @@ export default function App() {
         setLoadingNijigazo(false);
       }
     },
-    [fetchCachedApiJson],
+    [
+      config.apiBaseUrl,
+      config.nijigazoWorkerUrl,
+      fetchCachedApiJson,
+      fetchCachedNijigazoCfJson,
+    ],
   );
 
   const loadHken = useCallback(
@@ -1576,11 +1664,31 @@ export default function App() {
 
     try {
       const params = new URLSearchParams({ url: item.url });
-      const { ok, data } = await fetchCachedApiJson(
-        `/api/sites/nijigazo/detail?${params.toString()}`,
-        false,
-        10 * 60 * 1000,
-      );
+      const useCfEdgeNijigazo = Boolean(normalizeApiBase(config.nijigazoWorkerUrl));
+      let responsePair: { ok: boolean; data: any };
+      if (useCfEdgeNijigazo) {
+        try {
+          responsePair = await fetchCachedNijigazoCfJson(
+            `/detail?${params.toString()}`,
+            false,
+            15 * 60 * 1000,
+          );
+        } catch (edgeErr) {
+          if (!isGasRuntime(config.apiBaseUrl)) throw edgeErr;
+          responsePair = await fetchCachedApiJson(
+            `/api/sites/nijigazo/detail?${params.toString()}`,
+            false,
+            15 * 60 * 1000,
+          );
+        }
+      } else {
+        responsePair = await fetchCachedApiJson(
+          `/api/sites/nijigazo/detail?${params.toString()}`,
+          false,
+          15 * 60 * 1000,
+        );
+      }
+      const { ok, data } = responsePair;
 
       if (!ok || !data.ok) {
         if (data.cloudflareBlocked) {
@@ -2066,6 +2174,7 @@ export default function App() {
             apiBaseUrl={config.apiBaseUrl}
             cdnBaseUrl={config.cdnBaseUrl}
             nukibooksWorkerUrl={config.nukibooksWorkerUrl}
+            nijigazoWorkerUrl={config.nijigazoWorkerUrl}
             chapterNav={
               lastGallerySite === 'mangaraw' &&
               mangarawSelectedManga &&
@@ -2455,6 +2564,41 @@ export default function App() {
                 </p>
               </div>
 
+              <div className="space-y-2">
+                <label
+                  htmlFor="nijigazo-worker-url"
+                  className="block text-sm font-medium text-zinc-200"
+                >
+                  虹画像 専用 Cloudflare Worker URL（/api/cf/nijigazo/*）
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    id="nijigazo-worker-url"
+                    type="url"
+                    value={config.nijigazoWorkerUrl}
+                    onChange={(e) =>
+                      setConfig((prev) => ({ ...prev, nijigazoWorkerUrl: e.target.value }))
+                    }
+                    placeholder="https://streamlens-nijigazo.your-subdomain.workers.dev"
+                    className="flex-1 min-w-[240px] rounded-lg border border-zinc-800 bg-[#0A0D14] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  />
+                  {config.nijigazoWorkerUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig((prev) => ({ ...prev, nijigazoWorkerUrl: '' }))
+                      }
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 whitespace-nowrap"
+                    >
+                      クリア
+                    </button>
+                  )}
+                </div>
+                <p className="text-xs text-zinc-500 leading-relaxed">
+                  虹画像（niji-gazo.com）の一覧・作品詳細・画像をこの専用 Worker（cloudflare/nijigazo-worker.js）経由で取得し Base64 のみで返却します（NukiBooks Worker とは独立して動作します）。
+                </p>
+              </div>
+
               <div className="flex items-center justify-between text-sm">
                 <span className="text-zinc-300">サーバー環境変数 FLARESOLVERR_URL</span>
                 <span className="font-mono text-xs text-zinc-400">
@@ -2536,6 +2680,7 @@ export default function App() {
                       apiBaseUrl: DEFAULT_WORKER_API_BASE,
                       cdnBaseUrl: DEFAULT_CDN_BASE,
                       nukibooksWorkerUrl: DEFAULT_NUKIBOOKS_WORKER_BASE,
+                      nijigazoWorkerUrl: DEFAULT_NIJIGAZO_WORKER_BASE,
                       flareSolverrUrl: '',
                       userAgent: '',
                       cookie: '',
